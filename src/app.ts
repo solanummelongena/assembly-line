@@ -1,0 +1,291 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { LineDoc, ResolvedLine, RunState, Station } from './types.js';
+import { type Catalog, listTemplates } from './catalog.js';
+import { type LoadedConfig, loadConfig } from './config.js';
+import { type EngineDeps, currentStation, nextStep } from './engine.js';
+import { findBinary, harnessSpecs, invokeHarness, type Invoker } from './harness.js';
+import { type LineContext, instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
+import { artifactPath, packetPath, readEvents } from './store.js';
+import { UserError, exists, whoami, writeFile, writeYaml } from './util.js';
+
+// Helpers shared by the command line and the MCP server.
+
+export interface Project {
+  dir: string;
+  loaded: LoadedConfig;
+  ctx: LineContext;
+}
+
+export function openProject(dir: string): Project {
+  const loaded = loadConfig(dir);
+  return { dir, loaded, ctx: { projectDir: dir, catalogs: loaded.catalogs } };
+}
+
+export function depsFor(project: Project, run: RunState | undefined, say?: (m: string) => void, invoke: Invoker = invokeHarness): EngineDeps {
+  const cfg = structuredClone(project.loaded.config);
+  if (run?.options.harness) cfg.routing.default = { ...cfg.routing.default, harness: run.options.harness };
+  const specs = harnessSpecs(cfg);
+  const cache = new Map<string, boolean>();
+  return {
+    cfg,
+    specs,
+    invoke,
+    installed: (id) => {
+      if (!cache.has(id)) cache.set(id, !!specs[id] && !!findBinary(specs[id]!));
+      return cache.get(id)!;
+    },
+    actor: whoami(project.dir),
+    say,
+  };
+}
+
+export interface RunnableLine {
+  ref: string;
+  name: string;
+  source: 'local' | string;
+  description?: string;
+  audience?: string[];
+  version?: string;
+  extends?: string;
+  error?: string;
+}
+
+/** Every line that can be run from this project: its own lines, then catalog templates. */
+export function listRunnable(project: Project): RunnableLine[] {
+  const out: RunnableLine[] = [];
+  for (const l of listLocalLines(project.dir)) {
+    try {
+      const line = resolveLine(`local:${l.name}`, project.ctx);
+      out.push({ ref: l.name, name: l.name, source: 'local', description: line.description, audience: line.audience, version: line.version, extends: line.lineage[0] });
+    } catch (e) {
+      out.push({ ref: l.name, name: l.name, source: 'local', error: (e as Error).message });
+    }
+  }
+  for (const cat of project.loaded.catalogs) {
+    for (const t of listTemplates(cat)) {
+      out.push({ ref: t.ref, name: t.name, source: cat.name, description: t.description, audience: t.audience, version: t.version, extends: t.extends });
+    }
+  }
+  return out;
+}
+
+export function parseParams(pairs: string[] | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const pair of pairs ?? []) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) throw new UserError(`--param expects name=value, got "${pair}"`);
+    out[pair.slice(0, eq)] = pair.slice(eq + 1);
+  }
+  return out;
+}
+
+function stationLine(st: Station): string {
+  const kind = st.kind === 'agent' ? `agent/${st.role ?? 'implementer'}` : st.kind;
+  const flags = [
+    st.workspace === 'write' ? 'writes project' : '',
+    st.verdict ? 'verdict' : '',
+    st.independent ? 'independent' : '',
+    st.gate ? `gate:${st.gate}` : '',
+    st.on_fail ? `on fail -> ${st.on_fail.goto}` : '',
+    st.locked ? 'locked' : '',
+  ].filter(Boolean);
+  const io = [st.inputs?.length ? `in: ${st.inputs.join(', ')}` : '', st.outputs?.length ? `out: ${st.outputs.join(', ')}` : ''].filter(Boolean);
+  return `${st.id.padEnd(22)} ${kind.padEnd(18)} ${[...flags, ...io].join('; ')}`.trimEnd();
+}
+
+export function describeLine(line: ResolvedLine): string {
+  const out: string[] = [];
+  out.push(`${line.name}${line.version ? ` v${line.version}` : ''}  (${line.ref})`);
+  if (line.description) out.push(line.description);
+  if (line.audience?.length) out.push(`For: ${line.audience.join(', ')}`);
+  if (line.owner) out.push(`Owner: ${line.owner}`);
+  if (line.lineage.length) out.push(`Extends: ${line.lineage.join(' <- ')}`);
+  const names = Object.keys(line.params);
+  if (names.length) {
+    out.push('', 'Parameters:');
+    const preview = instantiate(line, {}, true).params;
+    for (const n of names) {
+      const p = line.params[n]!;
+      const value = line.values[n] ?? p.default;
+      out.push(`  ${n.padEnd(18)} ${value !== undefined ? `= ${JSON.stringify(preview[n])}` : '(required)'}${p.description ? `  ${p.description}` : ''}`);
+    }
+  }
+  out.push('', 'Stations:');
+  for (const st of instantiate(line, {}, true).stations) {
+    out.push(`  ${stationLine(st)}`);
+    if (st.kind === 'shell') out.push(`  ${' '.repeat(22)} $ ${st.run}`);
+  }
+  return out.join('\n');
+}
+
+export function runSummary(run: RunState): Record<string, unknown> {
+  const st = currentStation(run);
+  return {
+    id: run.id,
+    line: run.line.name,
+    line_ref: run.line.ref,
+    request: run.request,
+    status: run.status,
+    station: st?.id,
+    next: nextStep(run),
+    packet: run.status === 'awaiting-host' && st ? packetPath(run, st.id) : undefined,
+    review: run.status === 'awaiting-approval' && st ? (st.outputs ?? []).map((o) => artifactPath(run, o)) : undefined,
+    failure: run.failure,
+    stations: run.line.stations.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      role: s.role,
+      status: run.stations[s.id]?.status ?? 'pending',
+      attempts: run.stations[s.id]?.attempts ?? 0,
+      harness: run.stations[s.id]?.target?.harness,
+      model: run.stations[s.id]?.target?.model,
+      independence: run.stations[s.id]?.target?.independence,
+    })),
+  };
+}
+
+export function describeRun(run: RunState): string {
+  const out: string[] = [];
+  out.push(`Run ${run.id}`);
+  out.push(`Line: ${run.line.name} (${run.line.ref})   Status: ${run.status}`);
+  out.push(`Request: ${run.request.split('\n')[0]}`);
+  out.push('');
+  run.line.stations.forEach((st, i) => {
+    const ss = run.stations[st.id];
+    const current = i === run.cursor && run.status !== 'done';
+    const mark = ss?.status === 'done' ? '[x]' : ss?.status === 'failed' ? '[!]' : current ? '[>]' : '[ ]';
+    const who = ss?.target ? `${ss.target.harness}${ss.target.model ? ` (${ss.target.model})` : ''}` : st.kind === 'agent' ? '' : st.kind;
+    const extra = [ss && ss.attempts > 1 ? `${ss.attempts} attempts` : '', ss?.target?.independence ?? ''].filter(Boolean).join(', ');
+    out.push(`  ${mark} ${st.id.padEnd(22)} ${who}${extra ? `  ${extra}` : ''}`.trimEnd());
+  });
+  out.push('');
+  const st = currentStation(run);
+  if (run.status === 'awaiting-approval' && st?.kind === 'human' && st.instructions) {
+    out.push(st.instructions.trim(), '');
+  }
+  out.push(`Next: ${nextStep(run)}`);
+  return out.join('\n');
+}
+
+export function describeLog(project: Project, run: RunState): string {
+  return readEvents(project.dir, run.id)
+    .map((e) => {
+      const data = e.data ? ' ' + JSON.stringify(e.data) : '';
+      return `${e.ts}  ${e.type.padEnd(18)} ${(e.station ?? '').padEnd(20)} ${e.actor ?? ''}${data.length > 200 ? data.slice(0, 200) + '...' : data}`.trimEnd();
+    })
+    .join('\n');
+}
+
+/** A resolved line written out as one self-contained file: no extends, prompts inline. */
+export function flattenDoc(line: ResolvedLine, extra: Partial<LineDoc> = {}): LineDoc {
+  const params: LineDoc['params'] = {};
+  for (const [k, p] of Object.entries(line.params)) {
+    params[k] = { ...p, ...(line.values[k] !== undefined ? { default: line.values[k] } : {}) };
+  }
+  return {
+    name: line.name,
+    version: line.version,
+    description: line.description,
+    audience: line.audience,
+    owner: line.owner,
+    tags: line.tags,
+    ...extra,
+    params: Object.keys(params).length ? params : undefined,
+    stations: line.stations.map((st) => {
+      const { origin: _origin, ...rest } = st;
+      return rest;
+    }),
+  };
+}
+
+/** Add a template to the project: linked (extends, receives updates) or forked (a full copy). */
+export function useTemplate(project: Project, ref: string, opts: { as?: string; fork?: boolean; values?: Record<string, string> }): string {
+  const line = resolveLine(ref, project.ctx);
+  if (line.ref.startsWith('local:')) throw new UserError(`"${ref}" is already a line in this project`);
+  instantiate(line, opts.values ?? {}, true);
+  const name = opts.as ?? line.name;
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) throw new UserError(`Line name "${name}" must be lowercase letters, digits, dashes or underscores`);
+  if (listLocalLines(project.dir).some((l) => l.name === name)) {
+    throw new UserError(`This project already has a line named "${name}". Pick another with --as.`);
+  }
+  const file = path.join(localLinesDir(project.dir), `${name}.yaml`);
+  const pinned = `${line.ref}${line.version ? `@${line.version}` : ''}`;
+  if (opts.fork) {
+    const doc = flattenDoc(line, { name, forked_from: pinned });
+    for (const [k, v] of Object.entries(opts.values ?? {})) doc.params![k] = { ...doc.params![k], default: v };
+    writeYaml(file, doc);
+    return file;
+  }
+  const lines = [
+    `# This line extends the shared template ${line.ref}.`,
+    '# It stays linked: when the template is updated, this line picks up the changes.',
+    `name: ${name}`,
+    `extends: ${line.ref}`,
+  ];
+  const values = Object.entries(opts.values ?? {});
+  if (values.length) {
+    lines.push('with:');
+    for (const [k, v] of values) lines.push(`  ${k}: ${JSON.stringify(v)}`);
+  } else if (Object.keys(line.params).length) {
+    lines.push('# Parameter values for this project:', '# with:');
+    for (const [k, p] of Object.entries(line.params)) lines.push(`#   ${k}: ${JSON.stringify(line.values[k] ?? p.default ?? '')}`);
+  }
+  const ids = line.stations.map((s) => s.id);
+  lines.push(
+    '',
+    `# Stations you can change: ${ids.join(', ')}`,
+    '# patch:',
+    `#   - update: { id: ${ids[0]}, append_instructions: "Extra guidance for our team." }`,
+    `#   - insert:`,
+    `#       after: ${ids[0]}`,
+    '#       station: { id: my-check, run: "npm run lint" }',
+    `#   - remove: ${ids[ids.length - 1]}`,
+    '',
+  );
+  writeFile(file, lines.join('\n'));
+  return file;
+}
+
+/** Copy one of this project's lines into a catalog so others can use it as a template. */
+export function publishTemplate(
+  project: Project,
+  lineName: string,
+  catalog: Catalog,
+  opts: { as?: string; version?: string; flatten?: boolean },
+): { dir: string; ref: string } {
+  if (catalog.scope === 'builtin') throw new UserError('The built-in catalog is read-only. Publish to one of your own catalogs.');
+  if (!catalog.available) throw new UserError(`Catalog "${catalog.name}" is not available: ${catalog.problem}`);
+  const local = listLocalLines(project.dir).find((l) => l.name === lineName);
+  if (!local) throw new UserError(`This project has no line named "${lineName}"`);
+  const line = resolveLine(`local:${lineName}`, project.ctx);
+  instantiate(line, {}, true);
+  const name = opts.as ?? lineName;
+  const dir = path.join(catalog.dir, 'templates', name);
+  const ref = `${catalog.name}/${name}`;
+  const had = exists(dir);
+  const backup = had ? fs.mkdtempSync(path.join(catalog.dir, '.publish-')) : undefined;
+  if (backup) fs.cpSync(dir, backup, { recursive: true });
+  fs.rmSync(dir, { recursive: true, force: true });
+  try {
+    if (opts.flatten) {
+      writeYaml(path.join(dir, 'line.yaml'), flattenDoc(line, { name, version: opts.version ?? line.version }));
+    } else {
+      if (path.basename(local.file) === 'line.yaml') fs.cpSync(path.dirname(local.file), dir, { recursive: true });
+      else fs.mkdirSync(dir, { recursive: true });
+      const raw = fs.readFileSync(local.file, 'utf8');
+      const header = `name: ${name}\n${opts.version ? `version: ${JSON.stringify(opts.version)}\n` : ''}`;
+      const body = raw.replace(/^name:.*\n/m, '').replace(opts.version ? /^version:.*\n/m : /$^/, '');
+      writeFile(path.join(dir, 'line.yaml'), header + body);
+    }
+    // Others load it from the catalog, not from this project, so check it resolves from there.
+    instantiate(resolveLine(ref, project.ctx), {}, true);
+  } catch (e) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (backup) fs.cpSync(backup, dir, { recursive: true });
+    throw new UserError(`Not published: the template would not load from the catalog.\n${(e as Error).message}\nTry --flatten to publish a self-contained copy.`);
+  } finally {
+    if (backup) fs.rmSync(backup, { recursive: true, force: true });
+  }
+  return { dir, ref };
+}

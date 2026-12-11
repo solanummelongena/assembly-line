@@ -1,0 +1,38 @@
+name: independent-review
+version: "1.0.0"
+description: Building block. A reviewer who did not do the work judges it against written criteria.
+audience: [any]
+params:
+  criteria:
+    description: Artifact that holds the acceptance criteria.
+    required: true
+  work:
+    description: Artifact that holds or describes the work being judged.
+    required: true
+  subject:
+    description: What is being judged, in a few words.
+    default: the work
+  report:
+    description: File name for the review report.
+    default: review.md
+stations:
+  - id: check
+    name: Independent review
+    role: reviewer
+    independent: true
+    verdict: true
+    workspace: read
+    inputs: ["{{params.criteria}}", "{{params.work}}"]
+    outputs: ["{{params.report}}"]
+    instructions: |
+      Judge {{params.subject}} against the acceptance criteria in `{{params.criteria}}`.
+      You did not do this work. Trust what you can check, not what the author says.
+
+      1. List each acceptance criterion. For each, say whether it is met, and give the
+         evidence: a file and line, a command you ran and its result, or a quoted passage.
+      2. Look for what the criteria did not anticipate: mistakes, gaps, unsupported
+         claims, and anything that goes beyond what was asked.
+      3. Separate what must be fixed from what is only a suggestion.
+
+      Write the report in this order: verdict in one sentence, must-fix items (each
+      specific enough to act on), criteria table, suggestions.

@@ -1,0 +1,466 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import {
+  depsFor, describeLine, describeLog, describeRun, listRunnable, openProject, parseParams,
+  publishTemplate, runSummary, useTemplate, type Project,
+} from './app.js';
+import { checkName, initCatalog, isGitSource, listTemplates, removeClone, updateCatalog } from './catalog.js';
+import { editCatalogEntries, repoConfigFile, userConfigFile } from './config.js';
+import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun } from './engine.js';
+import { findBinary, harnessSpecs, isAllowed } from './harness.js';
+import { installFrontDoor, installTargets } from './install.js';
+import { instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
+import { serveMcp } from './mcp.js';
+import { listRunIds, loadRun, packetPath } from './store.js';
+import type { RunState } from './types.js';
+import { UserError, exists, findProjectDir, whoami, writeFile } from './util.js';
+
+const HELP = `asm - run work end to end through gated, shareable lines
+
+Getting started
+  asm init [--harness <name>]         set up this project (and optionally a harness)
+  asm doctor                          show harnesses, catalogs and settings in effect
+  asm install <harness> [--mcp]       teach a harness to drive asm (writes an Agent Skill)
+
+Lines and templates
+  asm line list                       everything you can run here
+  asm line show <line>                stations and parameters of a line
+  asm line validate [<line>]          check one line, or all of this project's lines
+  asm template list [--audience <a>]  templates shared through catalogs
+  asm template use <ref> [--as <name>] [--fork] [--param k=v]
+                                      add a template to this project: linked by default
+                                      (gets updates), or --fork for a full private copy
+  asm template publish <line> --catalog <name> [--as <name>] [--release <version>] [--flatten]
+                                      share one of this project's lines as a template
+
+Catalogs (where shared templates live)
+  asm catalog list
+  asm catalog add <name> <path-or-git-url> [--ref <branch-or-tag>] [--repo]
+  asm catalog update [<name>]         fetch the latest from git catalogs
+  asm catalog remove <name> [--repo]
+  asm catalog init <dir> --name <name> [--owner <team>]
+
+Runs
+  asm run <line> "<request>" [--param k=v] [--auto] [--host <harness>] [--harness <name>]
+  asm status [<run>] [--all]          where a run stands and what it needs next
+  asm log [<run>]                     the run's audit trail
+  asm approve [<run>] [--note "..."]  sign off at a gate
+  asm reject [<run>] --feedback "..." send the work back with what should change
+  asm station show [<run>]            the work packet for the waiting station
+  asm station done [<run>] [--output name=file] [--verdict approve|revise]
+  asm retry [<run>] [--from <station>]
+  asm cancel [<run>]
+
+Other
+  asm mcp [--project <dir>]           serve these commands to chat apps over MCP
+  Add --json to list, show, status and run commands for machine-readable output.
+  <run> may be a full id, a unique part of one, or omitted for the most recent run.
+`;
+
+const OPTIONS = {
+  json: { type: 'boolean' },
+  all: { type: 'boolean' },
+  auto: { type: 'boolean' },
+  fork: { type: 'boolean' },
+  flatten: { type: 'boolean' },
+  mcp: { type: 'boolean' },
+  repo: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
+  host: { type: 'string' },
+  harness: { type: 'string' },
+  param: { type: 'string', multiple: true },
+  output: { type: 'string', multiple: true },
+  verdict: { type: 'string' },
+  feedback: { type: 'string' },
+  note: { type: 'string' },
+  from: { type: 'string' },
+  as: { type: 'string' },
+  catalog: { type: 'string' },
+  release: { type: 'string' },
+  ref: { type: 'string' },
+  name: { type: 'string' },
+  owner: { type: 'string' },
+  audience: { type: 'string' },
+  project: { type: 'string' },
+} as const;
+
+type Flags = ReturnType<typeof parseArgs<{ options: typeof OPTIONS }>>['values'];
+
+function print(text: string): void {
+  process.stdout.write(text.endsWith('\n') ? text : text + '\n');
+}
+
+function need(value: string | undefined, what: string): string {
+  if (!value) throw new UserError(`Missing ${what}. See "asm --help".`);
+  return value;
+}
+
+/** Report a run after a command changed it. The exit code is 1 only when the run failed. */
+function report(run: RunState, flags: Flags): void {
+  if (flags.json) print(JSON.stringify(runSummary(run), null, 2));
+  else print('\n' + describeRun(run));
+  if (run.status === 'failed') process.exitCode = 1;
+}
+
+function say(flags: Flags): ((m: string) => void) | undefined {
+  return flags.json ? undefined : (m) => process.stderr.write(m + '\n');
+}
+
+function cmdInit(project: Project, flags: Flags): void {
+  const dir = project.dir;
+  const cfgFile = repoConfigFile(dir);
+  if (!exists(cfgFile)) {
+    writeFile(
+      cfgFile,
+      [
+        '# Settings for this project. Everyone who works here shares them.',
+        '# Personal settings go in ~/.assembly-line/config.yaml and win over these.',
+        '',
+        '# Catalogs of shared templates, for example your team\'s:',
+        '# catalogs:',
+        '#   - name: platform',
+        '#     source: https://github.com/your-org/assembly-line-catalog.git',
+        '',
+        '# Who does which kind of station. A line names roles, never models.',
+        '# routing:',
+        '#   roles:',
+        '#     planner:     { harness: claude-code, tier: strong }',
+        '#     implementer: { harness: claude-code, tier: standard }',
+        '#     reviewer:    { harness: codex }',
+        '#   independence: prefer-cross-family   # reviewers from another lab when one is installed',
+        '',
+        '# autonomy: auto   # skip ordinary approval gates (required ones still stop)',
+        '',
+      ].join('\n'),
+    );
+  }
+  fs.mkdirSync(localLinesDir(dir), { recursive: true });
+  const ignore = path.join(dir, '.gitignore');
+  const cur = exists(ignore) ? fs.readFileSync(ignore, 'utf8') : '';
+  if (!cur.includes('.assembly-line/runs')) {
+    fs.writeFileSync(ignore, `${cur}${cur && !cur.endsWith('\n') ? '\n' : ''}.assembly-line/runs/\n`);
+  }
+  print(`Set up ${path.join(dir, '.assembly-line')}`);
+  if (flags.harness) cmdInstall(openProject(dir), flags.harness, flags);
+  print('\nNext:\n  asm line list                         see what you can run\n  asm run <line> "what you want done"   start a work order');
+}
+
+function cmdInstall(project: Project, harness: string, flags: Flags): void {
+  const specs = harnessSpecs(project.loaded.config);
+  const res = installFrontDoor(project.dir, harness, specs, { mcp: flags.mcp });
+  print(`Installed the assembly-line skill for ${installTargets(specs)[harness]!.label}:`);
+  for (const f of res.written) print(`  ${path.relative(project.dir, f)}`);
+  for (const n of res.notes) print(`Note: ${n}`);
+}
+
+function cmdDoctor(project: Project, flags: Flags): void {
+  const cfg = project.loaded.config;
+  const specs = harnessSpecs(cfg);
+  const harnesses = Object.entries(specs).map(([id, spec]) => ({
+    id,
+    label: spec.label ?? id,
+    installed: findBinary(spec) ?? null,
+    allowed: isAllowed(cfg, id),
+    family: spec.family ?? 'depends on model',
+    verified: spec.verified ?? 'defined in config',
+  }));
+  if (flags.json) {
+    print(JSON.stringify({ project: project.dir, harnesses, catalogs: project.loaded.catalogs, layers: project.loaded.layers, locked: project.loaded.locked, overridden: project.loaded.overridden, config: cfg }, null, 2));
+    return;
+  }
+  print(`Project: ${project.dir}\n\nHarnesses:`);
+  for (const h of harnesses) {
+    const state = !h.allowed ? 'not allowed by policy' : h.installed ? `installed at ${h.installed}` : 'not installed';
+    print(`  ${h.id.padEnd(12)} ${state}\n  ${' '.repeat(12)} ${h.verified}`);
+  }
+  if (!harnesses.some((h) => h.installed && h.allowed)) {
+    print('  None is installed. Runs still work: agent stations wait for whoever drives the run (use --host).');
+  }
+  print('\nCatalogs:');
+  for (const c of project.loaded.catalogs) {
+    print(`  ${c.name.padEnd(12)} ${c.available ? `${listTemplates(c).length} template(s)` : `UNAVAILABLE: ${c.problem}`}  [${c.scope}] ${c.source}`);
+  }
+  print('\nSettings come from (later wins):');
+  for (const l of project.loaded.layers) print(`  ${l.name}${l.file ? `  ${l.file}` : ''}`);
+  const locked = Object.entries(project.loaded.locked);
+  if (locked.length) {
+    print('\nLocked by policy:');
+    for (const [p, by] of locked) print(`  ${p}  (catalog ${by})`);
+  }
+  for (const o of project.loaded.overridden) {
+    print(`Warning: ${o.attemptedBy} sets ${o.path}, but catalog ${o.lockedBy} enforces its own value.`);
+  }
+  print(`\nRouting: default ${JSON.stringify(cfg.routing.default)}, independence ${cfg.routing.independence}`);
+  for (const [role, r] of Object.entries(cfg.routing.roles)) print(`  ${role.padEnd(12)} ${JSON.stringify(r)}`);
+}
+
+function cmdCatalog(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+  const scope = flags.repo ? 'repo' : 'user';
+  switch (sub) {
+    case undefined:
+    case 'list': {
+      if (flags.json) return print(JSON.stringify(project.loaded.catalogs, null, 2));
+      for (const c of project.loaded.catalogs) {
+        print(`${c.name.padEnd(14)} [${c.scope}] ${c.source}${c.ref ? ` @ ${c.ref}` : ''}`);
+        print(`  ${c.available ? `${listTemplates(c).length} template(s)${c.description ? `. ${c.description}` : ''}` : `UNAVAILABLE: ${c.problem}`}`);
+      }
+      return;
+    }
+    case 'add': {
+      const name = need(args[0], 'catalog name');
+      let source = need(args[1], 'catalog path or git URL');
+      checkName('Catalog', name);
+      if (project.loaded.catalogs.some((c) => c.name === name)) throw new UserError(`A catalog named "${name}" is already registered`);
+      if (!isGitSource(source)) {
+        const abs = path.resolve(source);
+        if (!exists(abs)) throw new UserError(`No such folder: ${abs}`);
+        source = scope === 'repo' ? path.relative(project.dir, abs) || '.' : abs;
+      }
+      const file = editCatalogEntries(scope, project.dir, (list) => [...list, { name, source, ...(flags.ref ? { ref: flags.ref } : {}) }]);
+      const cat = openProject(project.dir).loaded.catalogs.find((c) => c.name === name)!;
+      if (!cat.available) {
+        editCatalogEntries(scope, project.dir, (list) => list.filter((e) => e.name !== name));
+        throw new UserError(`Could not open catalog "${name}": ${cat.problem}`);
+      }
+      print(`Added catalog "${name}" (${listTemplates(cat).length} template(s)) to ${file}`);
+      if (scope === 'user') print('Tip: add --repo to record it in this project instead, so teammates get it too.');
+      return;
+    }
+    case 'remove': {
+      const name = need(args[0], 'catalog name');
+      const cat = project.loaded.catalogs.find((c) => c.name === name);
+      if (!cat || cat.scope === 'builtin') throw new UserError(`No removable catalog named "${name}"`);
+      editCatalogEntries(cat.scope as 'user' | 'repo', project.dir, (list) => list.filter((e) => e.name !== name));
+      if (cat.git) removeClone(name);
+      print(`Removed catalog "${name}"`);
+      return;
+    }
+    case 'update': {
+      const targets = project.loaded.catalogs.filter((c) => c.git && (!args[0] || c.name === args[0]));
+      if (args[0] && targets.length === 0) throw new UserError(`No git catalog named "${args[0]}"`);
+      if (targets.length === 0) print('No git catalogs to update.');
+      for (const c of targets) print(`${c.name}: now at ${updateCatalog(c)}`);
+      return;
+    }
+    case 'init': {
+      const dir = path.resolve(need(args[0], 'folder for the new catalog'));
+      const name = flags.name ?? path.basename(dir);
+      initCatalog(dir, name, flags.owner);
+      print(`Created catalog "${name}" in ${dir}`);
+      print(`Next:\n  asm catalog add ${name} ${dir}\n  asm template publish <line> --catalog ${name}\n  Put the folder in a git repo to share it with your team.`);
+      return;
+    }
+    default:
+      throw new UserError(`Unknown catalog command "${sub}"`);
+  }
+}
+
+function cmdTemplate(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+  switch (sub) {
+    case undefined:
+    case 'list': {
+      const all = project.loaded.catalogs.flatMap((c) => listTemplates(c));
+      const shown = flags.audience ? all.filter((t) => t.audience?.includes(flags.audience!)) : all;
+      if (flags.json) return print(JSON.stringify(shown, null, 2));
+      if (shown.length === 0) return print('No templates found.');
+      for (const t of shown) {
+        print(`${t.ref}${t.version ? ` v${t.version}` : ''}${t.audience?.length ? `  [${t.audience.join(', ')}]` : ''}${t.extends ? `  extends ${t.extends}` : ''}`);
+        if (t.description) print(`  ${t.description}`);
+      }
+      return;
+    }
+    case 'show':
+      return cmdLine(project, 'show', args, flags);
+    case 'use': {
+      const ref = need(args[0], 'template reference, like starter/software-feature');
+      const file = useTemplate(project, ref, { as: flags.as, fork: flags.fork, values: parseParams(flags.param) });
+      const name = path.basename(file, '.yaml');
+      print(`${flags.fork ? 'Forked' : 'Linked'} ${ref} as "${name}": ${path.relative(project.dir, file)}`);
+      print(flags.fork
+        ? 'It is now a full copy: edit it freely. It no longer receives updates from the template.'
+        : 'Edit the file to set parameters or patch stations. It keeps receiving updates from the template.');
+      print(`Run it with: asm run ${name} "<request>"`);
+      return;
+    }
+    case 'publish': {
+      const lineName = need(args[0], 'name of the line to publish');
+      const catName = need(flags.catalog, '--catalog <name>');
+      const cat = project.loaded.catalogs.find((c) => c.name === catName);
+      if (!cat) throw new UserError(`Unknown catalog "${catName}". See "asm catalog list".`);
+      const res = publishTemplate(project, lineName, cat, { as: flags.as, version: flags.release, flatten: flags.flatten });
+      print(`Published ${res.ref} to ${res.dir}`);
+      print(`Others can use it with: asm template use ${res.ref}`);
+      if (exists(path.join(cat.dir, '.git')) || cat.git) print(`To share it, commit and push in ${cat.dir}`);
+      return;
+    }
+    default:
+      throw new UserError(`Unknown template command "${sub}"`);
+  }
+}
+
+function cmdLine(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+  switch (sub) {
+    case undefined:
+    case 'list': {
+      const lines = listRunnable(project);
+      if (flags.json) return print(JSON.stringify(lines, null, 2));
+      const local = lines.filter((l) => l.source === 'local');
+      const shared = lines.filter((l) => l.source !== 'local');
+      if (local.length) {
+        print('This project:');
+        for (const l of local) print(`  ${l.ref.padEnd(34)} ${l.error ? `BROKEN: ${l.error.split('\n')[0]}` : `${l.extends ? `(extends ${l.extends}) ` : ''}${l.description ?? ''}`}`);
+        print('');
+      }
+      print('Shared templates:');
+      for (const l of shared) print(`  ${l.ref.padEnd(34)} ${l.description ?? ''}`);
+      return;
+    }
+    case 'show': {
+      const line = resolveLine(need(args[0], 'line name'), project.ctx);
+      if (flags.json) return print(JSON.stringify({ ...line, stations: instantiate(line, {}, true).stations }, null, 2));
+      return print(describeLine(line));
+    }
+    case 'validate': {
+      const refs = args[0] ? [args[0]] : listLocalLines(project.dir).map((l) => `local:${l.name}`);
+      if (refs.length === 0) return print('This project has no lines of its own to validate.');
+      let bad = 0;
+      for (const ref of refs) {
+        try {
+          const line = resolveLine(ref, project.ctx);
+          instantiate(line, {}, true);
+          print(`ok    ${ref} (${line.stations.length} stations)`);
+        } catch (e) {
+          bad += 1;
+          print(`FAIL  ${ref}\n${(e as Error).message.split('\n').map((l) => `      ${l}`).join('\n')}`);
+        }
+      }
+      if (bad) process.exitCode = 1;
+      return;
+    }
+    default:
+      throw new UserError(`Unknown line command "${sub}"`);
+  }
+}
+
+async function cmdRun(project: Project, args: string[], flags: Flags): Promise<void> {
+  const ref = need(args[0], 'line to run');
+  const request = args.slice(1).join(' ').trim() || (process.stdin.isTTY ? '' : fs.readFileSync(0, 'utf8').trim());
+  const line = resolveLine(ref, project.ctx);
+  const run = startRun({
+    line,
+    request,
+    params: parseParams(flags.param),
+    projectDir: project.dir,
+    host: flags.host !== undefined,
+    hostHarness: flags.host,
+    auto: flags.auto || project.loaded.config.autonomy === 'auto',
+    harness: flags.harness,
+    actor: whoami(project.dir),
+  });
+  say(flags)?.(`Started run ${run.id} on ${line.name}`);
+  await advance(run, depsFor(project, run, say(flags)));
+  report(run, flags);
+}
+
+function parseOutputs(pairs: string[] | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const pair of pairs ?? []) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) throw new UserError(`--output expects name=file, got "${pair}"`);
+    const file = pair.slice(eq + 1);
+    if (!exists(file)) throw new UserError(`No such file: ${file}`);
+    out[pair.slice(0, eq)] = fs.readFileSync(file, 'utf8');
+  }
+  return out;
+}
+
+async function main(): Promise<void> {
+  const { values: flags, positionals } = parseArgs({ options: OPTIONS, allowPositionals: true, strict: true });
+  const [cmd, ...rest] = positionals;
+  if (flags.version) return print('0.1.0');
+  if (flags.help || !cmd || cmd === 'help') return print(HELP);
+
+  const projectDir = flags.project ? path.resolve(flags.project) : cmd === 'init' ? process.cwd() : findProjectDir();
+  if (cmd === 'mcp') return serveMcp(projectDir);
+  const project = openProject(projectDir);
+  const runOf = (id?: string) => loadRun(project.dir, id);
+
+  switch (cmd) {
+    case 'init':
+      return cmdInit(project, flags);
+    case 'doctor':
+      return cmdDoctor(project, flags);
+    case 'install':
+      return cmdInstall(project, need(rest[0], `harness name (one of: ${Object.keys(installTargets(harnessSpecs(project.loaded.config))).join(', ')})`), flags);
+    case 'catalog':
+      return cmdCatalog(project, rest[0], rest.slice(1), flags);
+    case 'template':
+      return cmdTemplate(project, rest[0], rest.slice(1), flags);
+    case 'line':
+    case 'lines':
+      return cmdLine(project, rest[0], rest.slice(1), flags);
+    case 'run':
+      return cmdRun(project, rest, flags);
+    case 'status': {
+      if (flags.all) {
+        const runs = listRunIds(project.dir).map((id) => runOf(id));
+        if (flags.json) return print(JSON.stringify(runs.map(runSummary), null, 2));
+        if (runs.length === 0) return print('No runs yet.');
+        for (const r of runs) print(`${r.id.padEnd(48)} ${r.status.padEnd(18)} ${r.line.name}${currentStation(r) && r.status !== 'done' ? ` @ ${currentStation(r)!.id}` : ''}`);
+        return;
+      }
+      const run = runOf(rest[0]);
+      return print(flags.json ? JSON.stringify(runSummary(run), null, 2) : describeRun(run));
+    }
+    case 'log':
+      return print(describeLog(project, runOf(rest[0])));
+    case 'approve':
+    case 'reject': {
+      const run = runOf(rest[0]);
+      await decide(run, depsFor(project, run, say(flags)), cmd, cmd === 'approve' ? flags.note : flags.feedback);
+      return report(run, flags);
+    }
+    case 'station': {
+      const run = runOf(rest[1]);
+      const st = currentStation(run);
+      if (rest[0] === 'show') {
+        if (run.status !== 'awaiting-host' || !st) return print(describeRun(run));
+        return print(fs.readFileSync(packetPath(run, st.id), 'utf8'));
+      }
+      if (rest[0] === 'done') {
+        const verdict = flags.verdict?.toUpperCase();
+        if (verdict && verdict !== 'APPROVE' && verdict !== 'REVISE') throw new UserError('--verdict must be approve or revise');
+        await completeHostStation(run, depsFor(project, run, say(flags)), {
+          outputs: parseOutputs(flags.output),
+          verdict: verdict as 'APPROVE' | 'REVISE' | undefined,
+        });
+        return report(run, flags);
+      }
+      throw new UserError('Use "asm station show" or "asm station done".');
+    }
+    case 'retry': {
+      const run = runOf(rest[0]);
+      await retry(run, depsFor(project, run, say(flags)), flags.from);
+      return report(run, flags);
+    }
+    case 'cancel': {
+      const run = runOf(rest[0]);
+      cancel(run, depsFor(project, run));
+      return report(run, flags);
+    }
+    default:
+      throw new UserError(`Unknown command "${cmd}". See "asm --help".`);
+  }
+}
+
+main().catch((e: unknown) => {
+  if (e instanceof UserError || (e as { code?: string }).code?.startsWith('ERR_PARSE_ARGS')) {
+    process.stderr.write(`asm: ${(e as Error).message}\n`);
+  } else {
+    process.stderr.write(`asm: unexpected error\n${(e as Error).stack ?? e}\n`);
+  }
+  process.exitCode = 1;
+});

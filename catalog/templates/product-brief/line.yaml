@@ -1,0 +1,49 @@
+name: product-brief
+version: "1.0.0"
+description: Turn a product question into a researched, reviewed brief that a team can decide from.
+audience: [product, design, marketing]
+params:
+  sources:
+    description: Where the evidence lives (folders, files or links the researcher should read).
+    default: the documents in this project
+stations:
+  - id: frame
+    name: Frame the question
+    role: planner
+    workspace: read
+    prompt: prompts/frame.md
+    outputs: [frame.md]
+    gate: approval
+  - id: research
+    name: Gather the evidence
+    role: researcher
+    workspace: read
+    inputs: [frame.md]
+    outputs: [research.md]
+    instructions: |
+      Gather the evidence the brief needs, as framed in `frame.md`. Look in {{params.sources}}.
+
+      For each question in the frame, record what you found, where (file, page, link), and how
+      strong it is: measured, reported by a few people, or assumed. Say plainly where you
+      found nothing. Do not draw conclusions yet; the next station does that.
+  - id: draft
+    name: Draft the brief
+    role: writer
+    workspace: read
+    prompt: prompts/draft.md
+    inputs: [frame.md, research.md]
+    outputs: [brief.md]
+  - id: review
+    line: independent-review
+    with:
+      criteria: frame.md
+      work: brief.md
+      subject: the product brief in `brief.md`, checking every claim against `research.md` where you can
+    on_fail: { goto: draft, max_attempts: 3 }
+  - id: signoff
+    name: Owner sign-off
+    kind: human
+    gate: required-approval
+    outputs: [signoff.md]
+    instructions: Read brief.md and review.md. Approve to mark the brief final, or reject with what should change.
+    on_fail: { goto: draft, max_attempts: 3 }

@@ -1,0 +1,49 @@
+name: software-feature
+version: "1.0.0"
+description: Take a feature or change from request to verified, independently reviewed code.
+audience: [engineering]
+params:
+  test_command:
+    description: Command that must pass before the work is reviewed.
+    default: npm test
+stations:
+  - id: spec
+    name: Write the spec
+    role: planner
+    workspace: read
+    prompt: prompts/spec.md
+    outputs: [spec.md]
+    gate: approval
+  - id: plan
+    name: Plan the change
+    role: planner
+    workspace: read
+    prompt: prompts/plan.md
+    inputs: [spec.md]
+    outputs: [plan.md]
+  - id: build
+    name: Build it
+    role: implementer
+    workspace: write
+    prompt: prompts/build.md
+    inputs: [spec.md, plan.md]
+    outputs: [build-notes.md]
+  - id: verify
+    name: Run the checks
+    run: "{{params.test_command}}"
+    on_fail: { goto: build, max_attempts: 3 }
+  - id: review
+    line: independent-review
+    with:
+      criteria: spec.md
+      work: build-notes.md
+      subject: the code changes in the working tree (use `git diff` and `git status` to see them)
+    on_fail: { goto: build, max_attempts: 3 }
+  - id: deliver
+    name: Write up the delivery
+    role: mechanical
+    workspace: read
+    prompt: prompts/deliver.md
+    inputs: [spec.md, build-notes.md, review.md]
+    outputs: [delivery.md]
+    gate: approval

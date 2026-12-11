@@ -1,0 +1,49 @@
+name: data-analysis
+version: "1.0.0"
+description: Answer a question from data, with the numbers independently rechecked before anyone reads the report.
+audience: [data, finance, operations]
+params:
+  work_dir:
+    description: Folder in the project where analysis scripts and outputs are saved.
+    default: analysis
+stations:
+  - id: question
+    name: Pin down the question
+    role: planner
+    workspace: read
+    prompt: prompts/question.md
+    outputs: [analysis-plan.md]
+    gate: approval
+  - id: analyze
+    name: Do the analysis
+    role: implementer
+    workspace: write
+    inputs: [analysis-plan.md]
+    outputs: [findings.md]
+    instructions: |
+      Carry out the analysis in `analysis-plan.md`. Save every script and query under
+      `{{params.work_dir}}/` so the work can be re-run.
+
+      Write `findings.md`: each headline number with the exact command or query that
+      produces it, the row counts at each filtering step, the checks from the plan and
+      their results, and the caveats. Report what the data shows, including results
+      that do not support the expected answer.
+  - id: recheck
+    line: independent-review
+    with:
+      criteria: analysis-plan.md
+      work: findings.md
+      subject: the analysis in `findings.md`. Re-run the scripts or recompute the headline numbers yourself where you can
+    on_fail: { goto: analyze, max_attempts: 3 }
+  - id: report
+    name: Write the report
+    role: writer
+    workspace: read
+    inputs: [analysis-plan.md, findings.md, review.md]
+    outputs: [report.md]
+    gate: approval
+    instructions: |
+      Write `report.md` for the person who asked the question. Lead with the answer in
+      one or two sentences, then the two or three numbers that support it, then the
+      caveats that matter for their decision. Use plain language; define any term they
+      would not use themselves. End with how to reproduce the numbers.

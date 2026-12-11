@@ -1,0 +1,50 @@
+name: support-reply
+version: "1.0.0"
+description: Draft a customer reply, check it for accuracy and promises, and hold it for a person to send.
+audience: [support, customer-success]
+params:
+  policy:
+    description: Path to your support policy or tone guide in this project, if you have one.
+    default: none
+  tone:
+    description: How replies should sound.
+    default: warm, direct, no jargon
+stations:
+  - id: understand
+    name: Understand the case
+    role: planner
+    workspace: read
+    outputs: [case-notes.md]
+    instructions: |
+      Read the customer's message in the request. Policy or tone guide: {{params.policy}}.
+
+      Write `case-notes.md` with: what the customer is asking for, what they are feeling,
+      the facts we know, the facts we would need to verify before promising anything, and a
+      numbered list of what a good reply must do (answer the actual question, state next
+      steps and timing only if we can keep them, follow the policy).
+  - id: draft
+    name: Draft the reply
+    role: writer
+    workspace: none
+    inputs: [case-notes.md]
+    outputs: [reply.md]
+    instructions: |
+      Draft the reply to the customer from `case-notes.md`. Tone: {{params.tone}}.
+
+      Answer their question first. Promise only what the case notes say we can deliver.
+      Where a fact is unverified, say what we will check rather than guessing. Keep it
+      short enough to read on a phone. Output only the reply text.
+  - id: check
+    line: independent-review
+    with:
+      criteria: case-notes.md
+      work: reply.md
+      subject: the drafted customer reply in `reply.md`, for accuracy, promises we may not keep, tone and policy
+    on_fail: { goto: draft, max_attempts: 3 }
+  - id: send
+    name: Approve for sending
+    kind: human
+    gate: required-approval
+    outputs: [approval.md]
+    instructions: Read reply.md and review.md. Approve when the reply is ready to send to the customer. Nothing is sent automatically.
+    on_fail: { goto: draft, max_attempts: 3 }

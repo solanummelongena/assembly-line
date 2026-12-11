@@ -1,0 +1,222 @@
+// Shared types. The vocabulary:
+//   line     - a pipeline, defined in YAML
+//   station  - one step of a line (agent work, a shell check, or a human decision)
+//   run      - one work order moving down a line
+//   catalog  - a folder or git repo of shareable line templates plus an optional policy
+//   harness  - an agent CLI (Claude Code, Codex, Cursor, pi, ...) that can do a station
+
+export type StationKind = 'agent' | 'shell' | 'human' | 'line';
+export type Workspace = 'none' | 'read' | 'write';
+export type GateKind = 'approval' | 'required-approval';
+export type Tier = 'strong' | 'standard' | 'fast';
+
+export interface OnFail {
+  goto: string;
+  max_attempts?: number;
+}
+
+export interface Station {
+  id: string;
+  name?: string;
+  kind: StationKind;
+  /** Routing role for agent stations, e.g. planner, implementer, reviewer, mechanical. */
+  role?: string;
+  /** Markdown instructions. `prompt` (a file path) is read into this at load time. */
+  instructions?: string;
+  prompt?: string;
+  inputs?: string[];
+  outputs?: string[];
+  workspace?: Workspace;
+  /** Shell stations: the command to run in the project directory. */
+  run?: string;
+  /** Line stations: reference to another line, expanded in place at load time. */
+  line?: string;
+  with?: Record<string, string>;
+  /** Human sign-off after the station's work is done. */
+  gate?: GateKind;
+  /** Agent must end with `VERDICT: APPROVE` or `VERDICT: REVISE`. */
+  verdict?: boolean;
+  /** Must not be judged by the builder's own context; see routing.independence. */
+  independent?: boolean;
+  on_fail?: OnFail;
+  timeout_minutes?: number;
+  /** Lines that extend this one may not remove, replace or update the station. */
+  locked?: boolean;
+  /** Which line definition the station came from (set by the loader). */
+  origin?: string;
+}
+
+export interface ParamDecl {
+  description?: string;
+  default?: string;
+  required?: boolean;
+}
+
+export type PatchOp =
+  | { insert: { after?: string; before?: string; station: Station } }
+  | { remove: string }
+  | { update: { id: string; set?: Partial<Station>; append_instructions?: string } }
+  | { replace: { id: string; station: Station } };
+
+/** A line file as written on disk. */
+export interface LineDoc {
+  name?: string;
+  version?: string;
+  description?: string;
+  audience?: string[];
+  owner?: string;
+  tags?: string[];
+  extends?: string;
+  forked_from?: string;
+  params?: Record<string, ParamDecl>;
+  with?: Record<string, string>;
+  stations?: Station[];
+  patch?: PatchOp[];
+}
+
+/** A line after extends, patches and sub-lines are resolved. */
+export interface ResolvedLine {
+  name: string;
+  version?: string;
+  description?: string;
+  audience?: string[];
+  owner?: string;
+  tags?: string[];
+  /** Where it was loaded from, e.g. `local:my-feature` or `starter/software-feature`. */
+  ref: string;
+  /** Chain of line refs this one extends, nearest first. */
+  lineage: string[];
+  params: Record<string, ParamDecl>;
+  /** Values supplied by `with:` blocks along the extends chain. */
+  values: Record<string, string>;
+  stations: Station[];
+}
+
+export interface Route {
+  /** A harness id, `auto` (first installed, allowed harness) or `host` (the session driving the run). */
+  harness?: string;
+  model?: string;
+  tier?: Tier;
+  fallback?: Route[];
+  /** Used instead of this route once the station has failed `escalate_after` times. */
+  escalate?: Route;
+  escalate_after?: number;
+}
+
+export type Independence = 'fresh-context' | 'prefer-cross-family' | 'require-cross-family';
+
+export interface HarnessArgs {
+  base?: string[];
+  read?: string[];
+  write?: string[];
+  /** Template containing `{model}`; added only when a model is chosen. */
+  model?: string[];
+  /** Template containing `{prompt}`; omit when the prompt goes to stdin. */
+  prompt?: string[];
+  tail?: string[];
+}
+
+export interface HarnessSpec {
+  label?: string;
+  /** Executable names to look for on PATH, in order. */
+  bin: string[];
+  /** The lab whose models it runs, when it runs only one lab's. */
+  family?: string;
+  stdin?: boolean;
+  args: HarnessArgs;
+  tiers?: Partial<Record<Tier, string>>;
+  /** Where project-level Agent Skills go for this harness. */
+  skills_dir?: string;
+  /** How the flags above were checked; shown by `asm doctor`. */
+  verified?: string;
+}
+
+export interface CatalogEntry {
+  name: string;
+  /** A local path or a git URL. */
+  source: string;
+  ref?: string;
+}
+
+export interface Config {
+  autonomy: 'gated' | 'auto';
+  routing: {
+    default: Route;
+    roles: Record<string, Route>;
+    independence: Independence;
+  };
+  harnesses: {
+    prefer: string[];
+    allow?: string[];
+    definitions: Record<string, Partial<HarnessSpec>>;
+  };
+  limits: {
+    max_attempts: number;
+    station_timeout_minutes: number;
+  };
+  catalogs: CatalogEntry[];
+}
+
+export interface Target {
+  harness: string;
+  model?: string;
+  family?: string;
+  /** For independent stations: how independence from the builder was achieved. */
+  independence?: 'cross-family' | 'fresh-context' | 'same-session';
+  notes: string[];
+}
+
+export type RunStatus = 'running' | 'awaiting-approval' | 'awaiting-host' | 'done' | 'failed' | 'cancelled';
+export type StationStatus = 'pending' | 'running' | 'done' | 'failed';
+
+export interface StationState {
+  status: StationStatus;
+  /** How many times the station's work has been started. */
+  attempts: number;
+  /** How many times the station has sent the run back to an earlier station. */
+  failures: number;
+  target?: Target;
+  startedAt?: string;
+  endedAt?: string;
+  note?: string;
+}
+
+export interface Feedback {
+  from: string;
+  text: string;
+}
+
+export interface RunState {
+  id: string;
+  line: ResolvedLine;
+  request: string;
+  params: Record<string, string>;
+  projectDir: string;
+  status: RunStatus;
+  /** Index into line.stations of the station being worked on. */
+  cursor: number;
+  /** `work`: the station still has to do its job. `gate`: the job is done, a human must sign off. */
+  phase: 'work' | 'gate';
+  stations: Record<string, StationState>;
+  /** Feedback waiting to be handed to a station, keyed by station id. */
+  feedback: Record<string, Feedback[]>;
+  options: {
+    host: boolean;
+    hostHarness?: string;
+    auto: boolean;
+    /** Overrides routing.default.harness for this run only. */
+    harness?: string;
+  };
+  failure?: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+}
+
+export interface RunEvent {
+  ts: string;
+  type: string;
+  station?: string;
+  actor?: string;
+  data?: Record<string, unknown>;
+}
