@@ -20,7 +20,7 @@ request ─▶ spec ─▶ plan ─▶ build ─▶ verify ─▶ review ─▶ 
 Requires Node 20.11 or newer.
 
 ```bash
-git clone https://github.com/solanummelongena/assembly-line && cd assembly-line
+git clone https://github.com/thirstyeggplant/assembly-line && cd assembly-line
 npm install && npm link
 ```
 
