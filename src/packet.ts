@@ -3,21 +3,25 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { Feedback, RunState, Station, Step, Target } from './types.js';
 import { artifactPath, artifactsDir } from './store.js';
-import { exists, interpolate } from './util.js';
+import { exists, globMatch, interpolate } from './util.js';
 
 /** True when the engine takes the harness's final message as the station's single output file. */
 export function capturesReply(station: Station, target: Target): boolean {
-  return target.harness !== 'host' && (station.workspace ?? 'read') !== 'write' && (station.outputs?.length ?? 0) === 1;
+  if (target.harness === 'host' || (station.outputs?.length ?? 0) !== 1) return false;
+  // A cloud agent cannot write into this machine's run folder, so its reply is always the output.
+  return target.cloud || (station.workspace ?? 'read') !== 'write';
+}
+
+/** A fence long enough to hold text that itself contains code fences. */
+function fenced(text: string): string {
+  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
+  const fence = '`'.repeat(longest + 1);
+  return `${fence}\n${text.trimEnd()}\n${fence}`;
 }
 
 /** Where a station's earlier outputs are kept when the station is run again. */
 export function previousDir(run: RunState, stationId: string, attempt: number): string {
   return path.join(artifactsDir(run), '.previous', `${stationId}-${attempt}`);
-}
-
-function globMatch(pattern: string, value: string): boolean {
-  const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i');
-  return re.test(value);
 }
 
 /**
@@ -102,8 +106,16 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
   if (inputs.length) {
     lines.push('## Inputs');
     lines.push('');
-    lines.push('Read these files before you start:');
-    for (const name of inputs) lines.push(`- \`${name}\`: ${artifactPath(run, name)}`);
+    if (target.cloud) {
+      lines.push('These are the files earlier stations produced. They are not in the repository; they are given here in full.');
+      for (const name of inputs) {
+        const file = artifactPath(run, name);
+        lines.push('', `### \`${name}\``, '', exists(file) ? fenced(fs.readFileSync(file, 'utf8')) : '(not produced)');
+      }
+    } else {
+      lines.push('Read these files before you start:');
+      for (const name of inputs) lines.push(`- \`${name}\`: ${artifactPath(run, name)}`);
+    }
     lines.push('');
   }
 
@@ -112,7 +124,7 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
     lines.push('## Feedback to address');
     lines.push('');
     lines.push('An earlier attempt at this station was sent back. Fix what the feedback names; keep what was fine.');
-    if (exists(prev)) {
+    if (exists(prev) && !target.cloud) {
       for (const f of fs.readdirSync(prev)) lines.push(`- Your earlier \`${f}\`: ${path.join(prev, f)}`);
     }
     for (const fb of feedback) {
@@ -141,7 +153,10 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
 
   lines.push('## Rules');
   lines.push('');
-  if (workspace === 'write') lines.push(`- You may change files in the project at ${run.projectDir}.`);
+  if (target.cloud) {
+    if (workspace === 'write') lines.push('- You are working in your own clone of the repository. Change files there and commit your work to your branch. Do not open a pull request.');
+    else lines.push('- You may read the repository, but do not change or commit anything.');
+  } else if (workspace === 'write') lines.push(`- You may change files in the project at ${run.projectDir}.`);
   else if (workspace === 'read') lines.push(`- You may read the project at ${run.projectDir}, but do not change its files.`);
   else lines.push('- Work only from the request and the inputs; do not read or change project files.');
   if (station.verdict) {

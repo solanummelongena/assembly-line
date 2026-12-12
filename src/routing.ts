@@ -39,7 +39,7 @@ export function resolveTargets(station: Station, ctx: RouteContext): Target[] {
   const available = (id: string) => !!specs[id] && isAllowed(cfg, id) && ctx.installed(id);
   const make = (id: string, r: Route): Target => {
     const model = r.model ?? modelForTier(specs[id], r.tier ?? route.tier);
-    return { harness: id, model, family: familyOf(specs[id], model), notes: [] };
+    return { harness: id, model, family: familyOf(specs[id], model), notes: [], ...(specs[id]?.cloud ? { cloud: true } : {}) };
   };
 
   const list: Target[] = [];

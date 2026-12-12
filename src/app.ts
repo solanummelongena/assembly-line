@@ -4,10 +4,10 @@ import type { LineDoc, ResolvedLine, RunState, Station } from './types.js';
 import { type Catalog, listTemplates } from './catalog.js';
 import { type LoadedConfig, loadConfig } from './config.js';
 import { type EngineDeps, currentStation, nextStep } from './engine.js';
-import { findBinary, harnessSpecs, invokeHarness, type Invoker } from './harness.js';
+import { harnessSpecs, invokeHarness, isReady, type Invoker } from './harness.js';
 import { type LineContext, instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
 import { artifactPath, packetPath, readEvents } from './store.js';
-import { UserError, exists, whoami, writeFile, writeYaml } from './util.js';
+import { UserError, exists, money, whoami, writeFile, writeYaml } from './util.js';
 
 // Helpers shared by the command line and the MCP server.
 
@@ -32,7 +32,7 @@ export function depsFor(project: Project, run: RunState | undefined, say?: (m: s
     specs,
     invoke,
     installed: (id) => {
-      if (!cache.has(id)) cache.set(id, !!specs[id] && !!findBinary(specs[id]!));
+      if (!cache.has(id)) cache.set(id, isReady(specs[id]));
       return cache.get(id)!;
     },
     actor: whoami(project.dir),
@@ -138,6 +138,8 @@ export function runSummary(run: RunState): Record<string, unknown> {
     packet: run.status === 'awaiting-host' && st ? packetPath(run, st.id) : undefined,
     review: run.status === 'awaiting-approval' && st ? (st.outputs ?? []).map((o) => artifactPath(run, o)) : undefined,
     failure: run.failure,
+    cost_usd: run.cost?.costUsd,
+    tokens: run.cost ? { input: run.cost.inputTokens, output: run.cost.outputTokens } : undefined,
     stations: run.line.stations.map((s) => ({
       id: s.id,
       kind: s.kind,
@@ -173,6 +175,9 @@ export function describeRun(run: RunState): string {
     out.push(`  ${mark} ${st.id.padEnd(22)} ${who}${extra ? `  ${extra}` : ''}`.trimEnd());
   });
   out.push('');
+  if (run.cost?.costUsd !== undefined) {
+    out.push(`Cost so far: ${money(run.cost.costUsd)}${run.cost.estimated ? ' (partly estimated from token counts)' : ''}, as reported by the harnesses`, '');
+  }
   const st = currentStation(run);
   if (run.status === 'awaiting-approval' && st?.kind === 'human' && st.instructions) {
     out.push(st.instructions.trim(), '');

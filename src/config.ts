@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG: Config = {
     rate_limit_retries: 0,
     rate_limit_wait_minutes: 5,
   },
+  pricing: {},
   hooks: {},
   catalogs: [],
 };

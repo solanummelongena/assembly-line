@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunState, Station, StationState, Step, Target } from './types.js';
+import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunState, Station, StationState, Step, Target, Usage } from './types.js';
 import { type Invoker } from './harness.js';
 import { instantiate, shellLogName } from './line.js';
 import { type PacketExtras, buildPacket, capturesReply, parseSteps, parseVerdict, previousDir } from './packet.js';
 import { type RouteContext, resolveTargets } from './routing.js';
-import { artifactPath, artifactsDir, logEvent, newRunId, packetPath, saveRun } from './store.js';
-import { UserError, exists, nowIso, writeFile } from './util.js';
+import { artifactPath, artifactsDir, logEvent, newRunId, packetPath, saveRun, spentSince } from './store.js';
+import { UserError, exists, globMatch, money, nowIso, writeFile } from './util.js';
 
 export interface ShellOptions {
   cwd: string;
@@ -288,7 +288,45 @@ interface Dispatch {
   feedback?: RunState['feedback'][string];
 }
 
-type DispatchResult = { ok: true; target: Target; reply: string; durationMs: number } | { ok: false; detail: string };
+type DispatchResult = { ok: true; target: Target; reply: string; durationMs: number } | { ok: false; detail: string; stop?: boolean };
+
+/** Fill in a cost from token counts and the pricing table when the harness reported tokens only. */
+function priced(cfg: Config, model: string | undefined, usage: Usage | undefined): Usage | undefined {
+  if (!usage || usage.costUsd !== undefined || !model) return usage;
+  if (usage.inputTokens === undefined && usage.outputTokens === undefined) return usage;
+  for (const [pattern, price] of Object.entries(cfg.pricing ?? {})) {
+    if (!globMatch(pattern, model)) continue;
+    const costUsd = ((usage.inputTokens ?? 0) * price.input + (usage.outputTokens ?? 0) * price.output) / 1e6;
+    return { ...usage, costUsd, estimated: true };
+  }
+  return usage;
+}
+
+function addUsage(into: Usage | undefined, u: Usage): Usage {
+  const plus = (a: number | undefined, b: number | undefined) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
+  return {
+    costUsd: plus(into?.costUsd, u.costUsd),
+    inputTokens: plus(into?.inputTokens, u.inputTokens),
+    outputTokens: plus(into?.outputTokens, u.outputTokens),
+    estimated: into?.estimated || u.estimated || undefined,
+  };
+}
+
+/** Why no more agent work may start, if a budget has been reached. */
+function budgetProblem(run: RunState, deps: EngineDeps): string | undefined {
+  const { run_budget_usd: perRun, daily_budget_usd: perDay } = deps.cfg.limits;
+  const spent = run.cost?.costUsd ?? 0;
+  if (typeof perRun === 'number' && spent >= perRun) {
+    return `this run has cost ${money(spent)}, which reaches its budget of ${money(perRun)} (limits.run_budget_usd)`;
+  }
+  if (typeof perDay === 'number') {
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    const today = spentSince(run.projectDir, midnight);
+    if (today >= perDay) return `runs in this project have cost ${money(today)} today, which reaches the daily budget of ${money(perDay)} (limits.daily_budget_usd)`;
+  }
+  return undefined;
+}
 
 /**
  * Hand one piece of work to the first candidate that can finish it. A harness that
@@ -302,6 +340,13 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
   const timeoutMs = (st.timeout_minutes ?? deps.cfg.limits.station_timeout_minutes) * 60000;
   const rounds = 1 + Math.max(0, deps.cfg.limits.rate_limit_retries ?? 0);
   let detail = 'no harness is available';
+  if (workers.some((t) => t.harness !== 'mock')) {
+    const over = budgetProblem(run, deps);
+    if (over) {
+      logEvent(run, { type: 'budget.reached', station: st.id, data: { reason: over } });
+      return { ok: false, stop: true, detail: `${over}. Raise the budget, then "asm retry"` };
+    }
+  }
   for (let round = 0; round < rounds; round++) {
     let allLimited = workers.length > 0;
     for (let i = 0; i < workers.length; i++) {
@@ -317,12 +362,27 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
         return { ok: true, target, reply: mockReply(st, ss.attempts, d.extras ?? {}), durationMs: 0 };
       }
       const spec = deps.specs[target.harness]!;
+      if (target.cloud && (st.outputs?.length ?? 0) > 1) {
+        detail = `${spec.label ?? target.harness} can hand back one output, and station "${st.id}" has ${st.outputs!.length}`;
+        allLimited = false;
+        continue;
+      }
       const res = await deps.invoke({
         harness: target.harness, spec, prompt: packet, cwd: run.projectDir,
         workspace: st.workspace ?? 'read', model: target.model, timeoutMs,
+        branch: `asm/${run.id}-${st.id.replace(/[^a-z0-9-]/gi, '-')}-${ss.attempts}${d.extras?.step ? `-${d.extras.step.index}` : ''}`,
       });
+      const usage = priced(deps.cfg, target.model, res.usage);
+      const spend = usage
+        ? { costUsd: usage.costUsd, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, costEstimated: usage.estimated }
+        : {};
+      if (usage) {
+        ss.cost = addUsage(ss.cost, usage);
+        run.cost = addUsage(run.cost, usage);
+      }
       if (res.ok) {
-        logEvent(run, { type: 'harness.finished', station: st.id, data: { ...meta, ok: true, exitCode: res.exitCode, durationMs: res.durationMs } });
+        logEvent(run, { type: 'harness.finished', station: st.id, data: { ...meta, ...spend, ok: true, exitCode: res.exitCode, durationMs: res.durationMs } });
+        if (target.cloud) for (const note of res.stderr.split('\n').filter(Boolean)) deps.say?.(`    ${note}`);
         return { ok: true, target, reply: res.stdout, durationMs: res.durationMs };
       }
       const timedOut = res.timedOut ?? /without finishing/.test(res.error ?? '');
@@ -330,7 +390,7 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
       const reason = timedOut ? 'timeout' : limited ? 'rate-limit' : 'error';
       logEvent(run, {
         type: 'harness.finished', station: st.id,
-        data: { ...meta, ok: false, exitCode: res.exitCode, durationMs: res.durationMs, error: res.error, reason },
+        data: { ...meta, ...spend, ok: false, exitCode: res.exitCode, durationMs: res.durationMs, error: res.error, reason },
       });
       const why = res.error ?? (res.stderr.trim().split('\n').slice(-3).join(' ') || `exit code ${res.exitCode}`);
       detail = `${spec.label ?? target.harness} could not finish station "${st.id}": ${why}`;
@@ -532,7 +592,7 @@ async function doAgentStation(run: RunState, st: Station, deps: EngineDeps): Pro
 
   const res = await dispatch(run, st, deps, candidates, { role: st.role ?? 'implementer', feedback });
   if (!res.ok) {
-    const host = candidates.find((t) => t.harness === 'host');
+    const host = res.stop ? undefined : candidates.find((t) => t.harness === 'host');
     if (host) {
       deps.say?.(`    ${res.detail}; handing the station to the session driving the run`);
       logEvent(run, { type: 'harness.failover', station: st.id, data: { to: 'host', reason: 'error' } });

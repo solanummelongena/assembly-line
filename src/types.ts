@@ -156,6 +156,63 @@ export interface HarnessSpec {
   skills_dir?: string;
   /** How the flags above were checked; shown by `asm doctor`. */
   verified?: string;
+  /** How to read cost and token counts out of the CLI's structured output. */
+  usage?: UsageSpec;
+  /** Set for a hosted agent reached over HTTP instead of a local command. */
+  cloud?: CloudSpec;
+}
+
+export interface UsageSpec {
+  /** Extra arguments that make the CLI print structured output. */
+  args: string[];
+  format: 'json' | 'jsonl';
+  /** Where the final message is. In jsonl, `<event type>:<path>`; the last match wins. */
+  reply: string;
+  /** Path to a true/false field that marks a failed call. */
+  error?: string;
+  cost_usd?: string;
+  /** Paths to token counts; all matches are added up. `*` matches any key. */
+  input_tokens?: string[];
+  output_tokens?: string[];
+}
+
+/** What one call to a harness used. */
+export interface Usage {
+  costUsd?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  /** True when the cost was worked out from token counts and the `pricing` table. */
+  estimated?: boolean;
+}
+
+/**
+ * A hosted coding agent: start a job on a git repository, poll until it ends, then
+ * collect its reply and the branch it pushed. Strings may use {prompt}, {repo},
+ * {repo_slug}, {ref}, {branch}, {model} and {id}.
+ */
+export interface CloudSpec {
+  base_url: string;
+  /** Environment variable that holds the API key. */
+  key_env: string;
+  auth?: 'bearer' | 'basic';
+  /** Send the key in this header instead of Authorization. */
+  auth_header?: string;
+  start: { path: string; body: unknown };
+  /** Path to the job id in the start response. */
+  id: string;
+  poll: { path: string; interval_seconds?: number };
+  /** Path to the job status in the poll response. */
+  status: string;
+  done: string[];
+  failed?: string[];
+  /** Path in the poll response to the branch the agent pushed. */
+  branch?: string;
+  /** Path in the poll response to a page a person can open. */
+  link?: string;
+  /** Path in the poll response to a summary, used when there is no reply to fetch. */
+  summary?: string;
+  /** A second request that returns the agent's messages. */
+  reply?: { path: string; text: string; where?: Record<string, string> };
 }
 
 export interface CatalogEntry {
@@ -183,7 +240,13 @@ export interface Config {
     /** When every candidate harness is rate limited: how many times to wait and try again. */
     rate_limit_retries: number;
     rate_limit_wait_minutes: number;
+    /** Stop a run once the harnesses report it has cost this much, in US dollars. */
+    run_budget_usd?: number;
+    /** Stop starting agent work in this project once today's runs have cost this much. */
+    daily_budget_usd?: number;
   };
+  /** US dollars per million tokens, by model name pattern, for harnesses that report tokens but not cost. */
+  pricing: Record<string, { input: number; output: number }>;
   /** Shell commands run around stations. A failing `before_station` hook stops the run. */
   hooks: Partial<Record<HookEvent, string[]>>;
   catalogs: CatalogEntry[];
@@ -197,6 +260,8 @@ export interface Target {
   family?: string;
   /** For independent stations: how independence from the builder was achieved. */
   independence?: 'cross-family' | 'fresh-context' | 'same-session';
+  /** A hosted agent: it works in its own clone and cannot read this machine's files. */
+  cloud?: boolean;
   notes: string[];
 }
 
@@ -217,6 +282,8 @@ export interface StationState {
   startedAt?: string;
   endedAt?: string;
   note?: string;
+  /** What the station's calls cost, where the harness reports it. */
+  cost?: Usage;
 }
 
 export interface Feedback {
@@ -246,6 +313,8 @@ export interface RunState {
     harness?: string;
   };
   failure?: string;
+  /** Running total of what the harnesses reported for this run. */
+  cost?: Usage;
   /** Set once the on_finish hooks have run for the current outcome. */
   finishNotified?: boolean;
   createdAt: string;

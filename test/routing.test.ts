@@ -83,9 +83,9 @@ test('a role can escalate to a stronger route after failed attempts', () => {
 
 test('each built-in harness is launched with the right flags', () => {
   const h = BUILTIN_HARNESSES;
-  assert.deepEqual(buildArgv(h['claude-code']!, 'write', 'opus', 'P'), ['-p', '--permission-mode', 'acceptEdits', '--model', 'opus']);
-  assert.deepEqual(buildArgv(h['claude-code']!, 'read', undefined, 'P'), ['-p']);
-  assert.deepEqual(buildArgv(h.codex!, 'read', 'm', 'P'), ['exec', '--sandbox', 'read-only', '--model', 'm', '-']);
+  assert.deepEqual(buildArgv(h['claude-code']!, 'write', 'opus', 'P'), ['-p', '--permission-mode', 'acceptEdits', '--output-format', 'json', '--model', 'opus']);
+  assert.deepEqual(buildArgv(h['claude-code']!, 'read', undefined, 'P'), ['-p', '--output-format', 'json']);
+  assert.deepEqual(buildArgv(h.codex!, 'read', 'm', 'P'), ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--model', 'm', '-']);
   assert.deepEqual(buildArgv(h.gemini!, 'write', undefined, 'P'), ['--approval-mode', 'auto_edit', '-p', 'P']);
   assert.deepEqual(buildArgv(h.pi!, 'read', 'x/y', 'P'), ['-p', '--no-session', '--tools', 'read,grep,find,ls', '--model', 'x/y', 'P']);
   assert.deepEqual(buildArgv(h.opencode!, 'write', undefined, 'P'), ['run', '--auto', 'P']);
@@ -100,7 +100,7 @@ test('teams can define their own harness or correct a built-in one in config', (
   };
   const specs = harnessSpecs(cfg);
   assert.deepEqual(buildArgv(specs.agy!, 'read', undefined, 'P'), ['run', 'P']);
-  assert.deepEqual(buildArgv(specs.codex!, 'write', undefined, 'P'), ['exec', '--full-auto', '-']);
+  assert.deepEqual(buildArgv(specs.codex!, 'write', undefined, 'P'), ['exec', '--skip-git-repo-check', '--full-auto', '-']);
   cfg.harnesses.definitions = { broken: { bin: ['x'], args: {} } };
   assert.throws(() => harnessSpecs(cfg), /needs "stdin: true" or an "args.prompt"/);
 });

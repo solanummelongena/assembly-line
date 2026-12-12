@@ -41,6 +41,37 @@ export function getPath(obj: unknown, dotted: string): unknown {
   return cur;
 }
 
+/** Every value at a dotted path, where `*` stands for any key or list item. */
+export function collect(obj: unknown, dotted: string): unknown[] {
+  let cur: unknown[] = [obj];
+  for (const part of dotted.split('.')) {
+    const next: unknown[] = [];
+    for (const item of cur) {
+      if (Array.isArray(item)) {
+        if (part === '*') next.push(...item);
+        else if (/^\d+$/.test(part) && item[Number(part)] !== undefined) next.push(item[Number(part)]);
+      } else if (isObject(item)) {
+        if (part === '*') next.push(...Object.values(item));
+        else if (item[part] !== undefined) next.push(item[part]);
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/** Match a name against a pattern where `*` stands for any run of characters. Case is ignored. */
+export function globMatch(pattern: string, value: string): boolean {
+  const escaped = pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${escaped}$`, 'i').test(value);
+}
+
+/** A dollar amount, with more digits for small sums. */
+export function money(n: number): string {
+  if (n >= 1 || n === 0) return `$${n.toFixed(2)}`;
+  return `$${n.toFixed(4).replace(/0{1,2}$/, '')}`;
+}
+
 export function readYaml<T = unknown>(file: string): T {
   try {
     return YAML.parse(fs.readFileSync(file, 'utf8')) as T;

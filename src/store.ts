@@ -63,6 +63,20 @@ export function readEvents(projectDir: string, id: string): RunEvent[] {
     .map((l) => JSON.parse(l) as RunEvent);
 }
 
+/** What harnesses reported spending in this project since a point in time, in US dollars. */
+export function spentSince(projectDir: string, since: Date): number {
+  let total = 0;
+  for (const id of listRunIds(projectDir)) {
+    const file = path.join(runDir(projectDir, id), 'events.jsonl');
+    if (!exists(file) || fs.statSync(file).mtime < since) continue;
+    for (const e of readEvents(projectDir, id)) {
+      const cost = e.type === 'harness.finished' ? e.data?.costUsd : undefined;
+      if (typeof cost === 'number' && new Date(e.ts) >= since) total += cost;
+    }
+  }
+  return total;
+}
+
 export function listRunIds(projectDir: string): string[] {
   const dir = runsDir(projectDir);
   if (!exists(dir)) return [];

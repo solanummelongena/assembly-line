@@ -10,7 +10,7 @@ import { checkName, initCatalog, isGitSource, listTemplates, removeClone, update
 import { editCatalogEntries, repoConfigFile, userConfigFile } from './config.js';
 import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun } from './engine.js';
 import { testLines } from './fixture.js';
-import { findBinary, harnessSpecs, isAllowed } from './harness.js';
+import { findBinary, harnessSpecs, isAllowed, isReady } from './harness.js';
 import { installFrontDoor, installTargets } from './install.js';
 import { instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
 import { serveMcp } from './mcp.js';
@@ -178,7 +178,9 @@ function cmdDoctor(project: Project, flags: Flags): void {
   const harnesses = Object.entries(specs).map(([id, spec]) => ({
     id,
     label: spec.label ?? id,
-    installed: findBinary(spec) ?? null,
+    installed: spec.cloud ? (isReady(spec) ? `key in ${spec.cloud.key_env}` : null) : (findBinary(spec) ?? null),
+    cloud: !!spec.cloud,
+    needs: spec.cloud ? `set ${spec.cloud.key_env}` : undefined,
     allowed: isAllowed(cfg, id),
     family: spec.family ?? 'depends on model',
     verified: spec.verified ?? 'defined in config',
@@ -189,7 +191,7 @@ function cmdDoctor(project: Project, flags: Flags): void {
   }
   print(`Project: ${project.dir}\n\nHarnesses:`);
   for (const h of harnesses) {
-    const state = !h.allowed ? 'not allowed by policy' : h.installed ? `installed at ${h.installed}` : 'not installed';
+    const state = !h.allowed ? 'not allowed by policy' : h.cloud ? (h.installed ? `ready (${h.installed})` : `cloud agent, not set up: ${h.needs}`) : h.installed ? `installed at ${h.installed}` : 'not installed';
     print(`  ${h.id.padEnd(12)} ${state}\n  ${' '.repeat(12)} ${h.verified}`);
   }
   if (!harnesses.some((h) => h.installed && h.allowed)) {
