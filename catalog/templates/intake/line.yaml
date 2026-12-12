@@ -1,9 +1,10 @@
 name: intake
-version: "1.0.0"
-description: Give it any request. It picks the line that should handle it, fills in what that line needs, and starts a run there. It asks a person only when it cannot tell.
+version: "1.1.0"
+description: Give it any request. It picks the line that should handle it, fills in what that line needs, and starts a run there. A request that is really several pieces of work becomes several runs, and one that an unfinished run already covers is attached to that run. It asks a person only when it cannot tell.
 audience: [any]
-# Sorting changes no files, so a run of this line never gets a checkout of its own.
-checkout: shared
+# Sorting changes no files: a run of this line needs no checkout, and a shared server
+# works on it alongside whatever else is going on.
+checkout: none
 params:
   lines:
     description: The lines a request may be sent to, comma-separated, * allowed (for example "bug-fix, software-feature, docs-*"). Empty means any line this project can run.
@@ -15,11 +16,14 @@ stations:
   - id: lines
     name: List the lines a request can go to
     run: asm line list --json --only "{{params.lines}}"
+  - id: open
+    name: List the runs that are not finished
+    run: asm status --open --json
   - id: sort
     name: Pick the line for this request
     role: planner
     workspace: read
-    inputs: [lines.log]
+    inputs: [lines.log, open.log]
     outputs: [route.md]
     gate: when-asked
     instructions: |
@@ -52,6 +56,33 @@ stations:
            and every detail they gave; add only what you established (file paths, the
            failing command). Leave it out to pass the request on unchanged.
          - `params:` a value for each required parameter, and any other you are sure of.
+
+      One request, several pieces of work. If the request asks for things that do not depend
+      on each other and would be built, checked and accepted separately (two unrelated bugs,
+      a bug and a new feature), start a run for each. Use this form instead, with at most
+      six entries, and give every entry its own `request:` that stands on its own:
+
+          runs:
+            - line: <ref>
+              request: <the first piece of work, in full>
+              params: { ... }
+            - line: <ref>
+              request: <the second piece of work, in full>
+
+      Do not split work that belongs together: one feature with several parts, or a change
+      and its tests, is one run. The line's own planning station breaks that down.
+
+      Already being worked on. `open.log` lists the runs that are not finished, as JSON:
+      `id`, `line`, `status`, `request`, `by`. If one of them already covers this request
+      (the same fault, or the same change to the same thing, not merely the same area), do
+      not start another run. Write only this in the route block, with the `id` exactly as
+      listed:
+
+          same_as: <id of that run>
+
+      and say in a sentence why they are the same. The person who asked is then told how
+      that run ends. If the new request adds something the open run does not cover, it is
+      not the same: start a run for it.
 
       If you cannot tell which line fits, no line fits, or a required parameter has no value
       you can establish, do not guess. Add one line per question to `route.md`, each

@@ -10,7 +10,7 @@ import { closeCheckout, openCheckouts } from './checkout.js';
 import { checkName, initCatalog, isGitSource, listTemplates, removeClone, updateCatalog } from './catalog.js';
 import { editCatalogEntries, repoConfigFile, userConfigFile } from './config.js';
 import { fetchTicket, ticketRequest } from './connect.js';
-import { type EngineDeps, advance, cancel, completeHostStation, currentStation, decide, retry, startRun } from './engine.js';
+import { type EngineDeps, advance, cancel, completeHostStation, currentStation, decide, retry, startRun, updateRun } from './engine.js';
 import { testLines } from './fixture.js';
 import { findBinary, harnessSpecs, isAllowed, isReady } from './harness.js';
 import { installFrontDoor, installTargets } from './install.js';
@@ -26,7 +26,7 @@ import {
 } from './skills.js';
 import { collectStats, describeStats } from './stats.js';
 import { listRunIds, loadRun, logEvent, packetPath, saveRun } from './store.js';
-import type { RunState } from './types.js';
+import type { Priority, RunState } from './types.js';
 import { UserError, exists, findProjectDir, globMatch, slugify, whoami, writeFile } from './util.js';
 
 const HELP = `asm - run work end to end through gated, shareable lines
@@ -76,10 +76,11 @@ Catalogs (where shared templates live)
 Runs
   asm run <line> "<request>" [--param k=v] [--auto] [--host <harness>] [--harness <name>]
           [--checkout per-run|shared]   per-run: work in a checkout and branch of the run's own
+          [--priority high|normal|low]  where it stands in a shared server's queue
   asm run starter/intake "<request>"  let the intake line pick the line and start the run on it
   asm run <line> --ticket github:owner/repo#12 | jira:KEY-1 | linear:ENG-1
                                       take the request from a ticket, and report back on it
-  asm status [<run>] [--all]          where a run stands and what it needs next
+  asm status [<run>] [--all] [--open] where a run stands and what it needs next (--open: only unfinished runs)
   asm log [<run>]                     the run's audit trail
   asm approve [<run>] [--note "..."]  sign off at a gate
   asm reject [<run>] --feedback "..." send the work back with what should change
@@ -91,6 +92,8 @@ Runs
   asm checkout list                   runs that have a checkout of their own on disk
   asm checkout clean [<run>...] [--failed]
                                       remove checkouts of runs that are over; their work stays on a branch
+  asm checkout update <run> [--merge] bring a finished run's branch up to date with the branch it started
+                                      from and run its checks again; --merge then moves that branch up to it
   asm stats [--line <name>]           how runs ended, and time and pass rate per model
   asm lessons [--line <name>] [--by person|reviewer|check]
                                       every reason work was sent back, to turn repeats into checks
@@ -98,7 +101,7 @@ Runs
 Shared server (web page, permissions, chat apps on the web)
   asm server init [<name>=<dir> ...] [--auth tokens|header|none] [--url <public address>]
   asm server add <name> <dir>         serve another project
-  asm server token <user> [--role viewer|runner|approver|admin] [--name <label>] [--revoke]
+  asm server token <user> [--role viewer|requester|runner|approver|admin] [--name <label>] [--revoke]
   asm server show                     the settings in effect, without secrets
   asm serve [--port 4680] [--host 127.0.0.1] [--config <file>]
   asm login <address> --token <token> [--project <name>]
@@ -148,6 +151,10 @@ const OPTIONS = {
   checkout: { type: 'string' },
   only: { type: 'string' },
   failed: { type: 'boolean' },
+  open: { type: 'boolean' },
+  mine: { type: 'boolean' },
+  merge: { type: 'boolean' },
+  priority: { type: 'string' },
   ref: { type: 'string' },
   name: { type: 'string' },
   owner: { type: 'string' },
@@ -197,7 +204,7 @@ async function drive(project: Project, flags: Flags, run: RunState, step: (deps:
   if (all.some((r) => r.status === 'failed')) process.exitCode = 1;
 }
 
-function cmdCheckout(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+function cmdCheckout(project: Project, sub: string | undefined, args: string[], flags: Flags): void | Promise<void> {
   const runs = listRunIds(project.dir).map((id) => loadRun(project.dir, id));
   const open = openCheckouts(runs);
   switch (sub ?? 'list') {
@@ -231,8 +238,12 @@ function cmdCheckout(project: Project, sub: string | undefined, args: string[], 
       if (failed && !flags.failed && !wanted) out.push(`${failed} failed run(s) still have a checkout. Remove them too with: asm checkout clean --failed`);
       return print(out.join('\n'));
     }
+    case 'update': {
+      const run = loadRun(project.dir, need(args[0], 'run to bring up to date'));
+      return drive(project, flags, run, (deps) => updateRun(run, deps, { merge: flags.merge }));
+    }
     default:
-      throw new UserError(`Unknown checkout command "${sub}". Use "asm checkout list" or "asm checkout clean".`);
+      throw new UserError(`Unknown checkout command "${sub}". Use "asm checkout list", "asm checkout clean" or "asm checkout update".`);
   }
 }
 
@@ -635,6 +646,25 @@ async function cmdLine(project: Project, sub: string | undefined, args: string[]
   }
 }
 
+function readPriority(value: string | undefined): Priority | undefined {
+  if (value === undefined) return undefined;
+  if (value !== 'high' && value !== 'normal' && value !== 'low') throw new UserError(`--priority is high, normal or low, not "${value}"`);
+  return value;
+}
+
+/** An unfinished run in a few fields: what a sorter needs to tell whether a new request is already being handled. */
+function briefly(r: RunState): Record<string, unknown> {
+  return {
+    id: r.id,
+    line: r.line.name,
+    status: r.status,
+    station: currentStation(r)?.id,
+    started: r.createdAt,
+    by: r.createdBy,
+    request: r.request.length > 600 ? `${r.request.slice(0, 600)}...` : r.request,
+  };
+}
+
 async function cmdRun(project: Project, args: string[], flags: Flags): Promise<void> {
   const ref = need(args[0], 'line to run');
   let request = args.slice(1).join(' ').trim() || (process.stdin.isTTY || flags.ticket ? '' : fs.readFileSync(0, 'utf8').trim());
@@ -656,6 +686,7 @@ async function cmdRun(project: Project, args: string[], flags: Flags): Promise<v
     auto: flags.auto || project.loaded.config.autonomy === 'auto',
     harness: flags.harness,
     actor: whoami(project.dir),
+    priority: readPriority(flags.priority),
   });
   say(flags)?.(`Started run ${run.id} on ${line.name}`);
   if (run.checkout) {
@@ -809,8 +840,15 @@ async function main(): Promise<void> {
     case 'checkouts':
       return cmdCheckout(project, rest[0], rest.slice(1), flags);
     case 'status': {
-      if (flags.all) {
-        const runs = listRunIds(project.dir).map((id) => runOf(id));
+      if (flags.all || flags.open) {
+        let runs = listRunIds(project.dir).map((id) => runOf(id));
+        if (flags.open) {
+          // Runs that only pass a request on (intake) are left out, and so is the run asking.
+          const over = ['done', 'failed', 'cancelled'];
+          runs = runs.filter((r) => !over.includes(r.status) && r.id !== process.env.ASM_RUN_ID && !r.line.stations.some((s) => s.kind === 'handoff'));
+          if (flags.json) return print(JSON.stringify(runs.map(briefly), null, 2));
+          if (runs.length === 0) return print('No unfinished runs.');
+        }
         if (flags.json) return print(JSON.stringify(runs.map(runSummary), null, 2));
         if (runs.length === 0) return print('No runs yet.');
         for (const r of runs) print(`${r.id.padEnd(48)} ${r.status.padEnd(18)} ${r.line.name}${currentStation(r) && r.status !== 'done' ? ` @ ${currentStation(r)!.id}` : ''}`);

@@ -4,17 +4,18 @@ import http from 'node:http';
 import path from 'node:path';
 import { depsFor, describeLine, describeLog, describeRun, listRunnable, openProject, runSetup, type Project } from '../app.js';
 import { runSummary } from '../app.js';
-import { fetchTicket, slackApi, ticketRequest, verifySlack } from '../connect.js';
+import { fetchTicket, slackApi, ticketRequest, verifyGithub, verifySlack } from '../connect.js';
 import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun, type EngineDeps } from '../engine.js';
 import { invokeHarness, isAllowed, type Invoker } from '../harness.js';
 import { collectLessons, describeLessons } from '../lessons.js';
 import { resolveLine } from '../line.js';
 import { handleMcp, type McpContext, type McpRequest } from '../mcp.js';
 import { collectStats, describeStats } from '../stats.js';
-import { artifactsDir, listRunIds, loadRun, packetPath, readEvents } from '../store.js';
-import type { ResolvedLine, RunState } from '../types.js';
-import { UserError, exists } from '../util.js';
+import { artifactsDir, listRunIds, loadRun, logEvent, packetPath, readEvents, saveRun } from '../store.js';
+import type { Priority, ResolvedLine, RunState, Ticket } from '../types.js';
+import { UserError, exists, globMatch } from '../util.js';
 import { type Action, type Identity, type ServerConfig, denied, deniedDecision, identify, known } from './auth.js';
+import { alsoRequested } from '../app.js';
 
 // One small HTTP server: a web page for people, a JSON API for the remote command
 // line, the same tools over MCP for chat apps, and an endpoint for chat buttons.
@@ -46,7 +47,31 @@ interface Job {
   done: Promise<void>;
   abort: AbortController;
   started: boolean;
+  /** The run as the engine holds it while this job is queued or being worked on. */
+  run: RunState;
 }
+
+/** How a run uses the project: its own checkout, the shared project folder, or no files at all. */
+type Footing = 'own' | 'shared' | 'light';
+
+interface Waiting {
+  key: string;
+  run: RunState;
+  footing: Footing;
+  seq: number;
+  limits: { own: number; perLine?: Record<string, number>; perPerson?: number };
+  go: () => void;
+}
+
+interface Queue {
+  waiting: Waiting[];
+  working: Map<string, { footing: Footing; line: string; ref: string; person: string }>;
+}
+
+const RANKS: Record<Priority, number> = { high: 0, normal: 1, low: 2 };
+const isPriority = (v: unknown): v is Priority => v === 'high' || v === 'normal' || v === 'low';
+/** Runs that change no files (sorting a request) are quick; this many go at once whatever else is busy. */
+const LIGHT_AT_ONCE = 4;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const MAX_BODY = 2 * 1024 * 1024;
@@ -96,8 +121,8 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
   const log = opts.log ?? (() => undefined);
   const webDir = opts.webDir ?? webDirDefault();
   const active = new Map<string, Job>();
-  const tails = new Map<string, Promise<void>>();
-  const slots = new Map<string, { busy: number; waiting: (() => void)[] }>();
+  const queues = new Map<string, Queue>();
+  let arrivals = 0;
   // Each person as they last signed in, with the groups their sign-on gave them.
   const seen = new Map<string, Identity>();
   const problems = new Map<string, string>();
@@ -112,13 +137,15 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
   const depsOf = (name: string, project: Project, run: RunState | undefined, actor: string, signal?: AbortSignal): EngineDeps => ({
     ...depsFor(project, run, undefined, opts.invoke ?? invokeHarness, {
       actor,
-      connect: { project: name, env, runUrl: publicUrl ? (r) => `${publicUrl}/#/${name}/runs/${r.id}` : undefined },
+      connect: { project: name, env, runUrl: publicUrl ? (r) => `${publicUrl}/#/${name}/runs/${r.id}` : undefined, mention },
       // A run started by a handoff station is worked on like any other the server was given.
       onSpawn: (child) => {
         launch(name, project, actor, child, (deps) => advance(child, deps)).catch((e: unknown) => problems.set(`${name}/${child.id}`, (e as Error).message));
       },
       // Whoever's action leads to the new run must be allowed to start it themselves.
-      mayStart: (line) => {
+      mayStart: (line, parent) => {
+        // A request from the shared inbox goes where the inbox's own line may send it; an admin set that up.
+        if (parent.origin === 'inbox') return undefined;
         const person = seen.get(actor);
         if (person) return denied(cfg, person, 'run', line);
         // A trigger was set up by an admin to start runs; its line's own settings say where they may go.
@@ -130,39 +157,73 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     signal,
   });
 
-  /** Wait for one of a project's places for runs that have their own checkout. Resolves to a function that gives it back. */
-  function takeSlot(name: string, limit: number): Promise<() => void> {
-    const s = slots.get(name) ?? { busy: 0, waiting: [] };
-    slots.set(name, s);
-    const release = () => {
-      const next = s.waiting.shift();
-      if (next) next();
-      else s.busy -= 1;
-    };
-    if (s.busy < limit) {
-      s.busy += 1;
-      return Promise.resolve(release);
+  /** How to address someone in Slack so that they are notified, when their Slack account is known. */
+  function mention(person: string): string | undefined {
+    if (person.startsWith('slack:')) return `<@${person.slice(6)}>`;
+    const id = Object.entries(cfg.slack?.users ?? {}).find(([, user]) => user === person)?.[0];
+    return id ? `<@${id}>` : undefined;
+  }
+
+  const queueOf = (name: string): Queue => {
+    let q = queues.get(name);
+    if (!q) queues.set(name, (q = { waiting: [], working: new Map() }));
+    return q;
+  };
+
+  const inOrder = (q: Queue): Waiting[] => [...q.waiting].sort((x, y) => RANKS[x.run.priority ?? 'normal'] - RANKS[y.run.priority ?? 'normal'] || x.seq - y.seq);
+
+  /** Whether there is room to work on this run now, given what is being worked on. */
+  function fits(q: Queue, w: Waiting): boolean {
+    const working = [...q.working.values()];
+    const same = working.filter((x) => x.footing === w.footing).length;
+    if (w.footing === 'own' && same >= w.limits.own) return false;
+    if (w.footing === 'shared' && same >= 1) return false;
+    if (w.footing === 'light' && same >= LIGHT_AT_ONCE) return false;
+    const line = w.run.line;
+    for (const [pattern, max] of Object.entries(w.limits.perLine ?? {})) {
+      if (!globMatch(pattern, line.name) && !globMatch(pattern, line.ref)) continue;
+      if (working.filter((x) => globMatch(pattern, x.line) || globMatch(pattern, x.ref)).length >= max) return false;
+      break;
     }
-    return new Promise((resolve) => s.waiting.push(() => resolve(release)));
+    if (w.limits.perPerson !== undefined && working.filter((x) => x.person === w.run.createdBy).length >= w.limits.perPerson) return false;
+    return true;
+  }
+
+  /** Start whatever now has room: highest priority first, then whoever has waited longest. */
+  function pump(name: string): void {
+    const q = queueOf(name);
+    for (const w of inOrder(q)) {
+      if (!fits(q, w)) continue;
+      q.waiting.splice(q.waiting.indexOf(w), 1);
+      q.working.set(w.key, { footing: w.footing, line: w.run.line.name, ref: w.run.line.ref, person: w.run.createdBy });
+      w.go();
+    }
   }
 
   /**
-   * Do engine work in the background. Runs that share the project's checkout are worked on
-   * one at a time; runs with a checkout of their own are worked on together, up to
-   * `limits.concurrent_runs`. The caller hears back quickly: a mistake in the request
+   * Do engine work in the background. Each project has one queue. Runs that share the
+   * project's folder are worked on one at a time; runs with a checkout of their own
+   * together, up to `limits.concurrent_runs`; `limits.per_line` and `limits.per_person`
+   * cap how much of that one line or one person can take. Whoever waits is taken by
+   * priority, then by arrival. The caller hears back quickly: a mistake in the request
    * surfaces at once, long work carries on after the reply.
    */
   async function launch(name: string, project: Project, actor: string, run: RunState, work: (deps: EngineDeps) => Promise<unknown>): Promise<void> {
     const key = `${name}/${run.id}`;
     if (active.has(key)) throw new HttpError(409, 'This run already has work queued or in progress. Try again once it settles.');
     const abort = new AbortController();
-    const job: Job = { abort, started: false, done: Promise.resolve() };
+    const job: Job = { abort, started: false, done: Promise.resolve(), run };
     let failure: unknown;
-    const own = !!run.checkout;
-    const limit = Math.max(1, project.loaded.config.limits.concurrent_runs ?? 3);
-    let release: (() => void) | undefined;
-    const before: Promise<unknown> = own ? takeSlot(name, limit).then((r) => void (release = r)) : (tails.get(name) ?? Promise.resolve());
-    job.done = before
+    const q = queueOf(name);
+    const limits = project.loaded.config.limits;
+    let go!: () => void;
+    const turn = new Promise<void>((resolve) => (go = resolve));
+    q.waiting.push({
+      key, run, go, seq: arrivals++,
+      footing: run.checkout ? 'own' : run.line.checkout === 'none' ? 'light' : 'shared',
+      limits: { own: Math.max(1, limits.concurrent_runs ?? 3), perLine: limits.per_line, perPerson: limits.per_person },
+    });
+    job.done = turn
       .then(() => {
         job.started = true;
         return work(depsOf(name, project, run, actor, abort.signal));
@@ -179,16 +240,60 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
         },
       )
       .finally(() => {
-        release?.();
+        q.working.delete(key);
         active.delete(key);
+        pump(name);
       });
     active.set(key, job);
-    if (!own) tails.set(name, job.done);
+    pump(name);
     await Promise.race([job.done, sleep(150)]);
     if (failure) {
       problems.delete(key);
       throw failure instanceof UserError || failure instanceof HttpError ? failure : new HttpError(500, 'The server hit an unexpected error. It has been logged.');
     }
+  }
+
+  /** Where a run that is waiting stands in its project's queue. */
+  function placeInQueue(name: string, key: string): { position: number; waiting: number } | undefined {
+    const order = inOrder(queueOf(name));
+    const at = order.findIndex((w) => w.key === key);
+    return at < 0 ? undefined : { position: at + 1, waiting: order.length };
+  }
+
+  /** The line requests go to when nobody picked one, and the project for senders who cannot say which. */
+  function inboxOf(name?: string): { name: string; project: Project; line: ResolvedLine; params: Record<string, string> } {
+    if (cfg.inbox?.off) throw new HttpError(404, 'The shared inbox is turned off on this server. Start a run on a line instead.');
+    const pick = name ?? cfg.inbox?.project ?? (cfg.projects.length === 1 ? cfg.projects[0]!.name : undefined);
+    if (!pick) throw new HttpError(400, `Say which project this is for: ${cfg.projects.map((p) => p.name).join(', ')}.`);
+    const project = projectOf(pick);
+    return { name: pick, project, line: resolveLine(cfg.inbox?.line ?? 'starter/intake', project.ctx), params: { ...(cfg.inbox?.params ?? {}) } };
+  }
+
+  /** Take a request nobody picked a line for: start the inbox line on it, in the sender's name. */
+  async function takeRequest(who: Identity, text: string, into?: string, opts: { ticketRef?: string; ticket?: Ticket } = {}): Promise<{ name: string; run: RunState; url?: string }> {
+    const no = denied(cfg, who, 'request');
+    if (no) throw new HttpError(403, `Not allowed: ${no}.`);
+    const box = inboxOf(into);
+    let request = text.trim();
+    let ticket = opts.ticket;
+    if (opts.ticketRef) {
+      const got = await fetchTicket(box.project.loaded.config, opts.ticketRef, { env });
+      ticket = got.ticket;
+      request = ticketRequest(got.ticket, got.body, request);
+    }
+    if (!request) throw new HttpError(400, 'Say what you need: the request is empty.');
+    seen.set(who.user, who);
+    const run = startRun({
+      ...runSetup(box.project, box.line),
+      request,
+      params: box.params,
+      auto: box.project.loaded.config.autonomy === 'auto',
+      actor: who.user,
+      ticket,
+      origin: 'inbox',
+    });
+    await launch(box.name, box.project, who.user, run, (deps) => advance(run, deps));
+    return { name: box.name, run, url: publicUrl ? `${publicUrl}/#/${box.name}/runs/${run.id}` : undefined };
   }
 
   function must(who: Identity, action: Action, line?: Pick<ResolvedLine, 'name' | 'ref' | 'lineage'>): void {
@@ -203,7 +308,8 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     } catch (e) {
       throw e instanceof UserError ? new HttpError(404, e.message) : e;
     }
-    must(who, 'view', run.line);
+    // People always see what became of their own request.
+    if (run.createdBy !== who.user) must(who, 'view', run.line);
     return run;
   }
 
@@ -220,6 +326,11 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       ticket: run.ticket,
       busy: !!job,
       queued: !!job && !job.started,
+      queue: job && !job.started ? placeInQueue(name, key) : undefined,
+      priority: run.priority ?? 'normal',
+      mine: run.createdBy === who.user,
+      also_requested_by: full ? [...new Set(alsoRequested(run).map((a) => a.by))] : undefined,
+      origin: run.origin,
       // The server stopped while this run was being worked on. Nothing is running it now.
       interrupted: run.status === 'running' && !job,
       problem: problems.get(key),
@@ -245,6 +356,7 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
             }
           : undefined,
       may_run: !denied(cfg, who, 'run', run.line),
+      may_prioritise: !denied(cfg, who, 'approve', run.line),
       artifacts,
       text: describeRun(run).replace(/"asm (approve|reject|retry|station)/g, '"asm remote $1'),
     };
@@ -254,7 +366,13 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
 
   async function api(who: Identity, method: string, parts: string[], query: URLSearchParams, body: Record<string, unknown>): Promise<unknown> {
     if (parts[0] === 'me' && method === 'GET') {
-      return { user: who.user, role: who.role, groups: who.groups, via: who.via, projects: cfg.projects.map((p) => p.name), separate_approver: cfg.separate_approver };
+      return {
+        user: who.user, role: who.role, groups: who.groups, via: who.via, projects: cfg.projects.map((p) => p.name), separate_approver: cfg.separate_approver,
+        // Whether this person can drop a request in the shared inbox without picking a line.
+        may_request: !cfg.inbox?.off && !denied(cfg, who, 'request'),
+        // Whether their role lets them start a run on a line they pick (rules may still narrow which).
+        may_start: !denied(cfg, who, 'run'),
+      };
     }
     if (parts[0] !== 'projects' || !parts[1]) throw new HttpError(404, 'No such address.');
     const name = parts[1];
@@ -296,12 +414,18 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       return { lessons, text: describeLessons(lessons) };
     }
 
+    if (kind === 'requests' && method === 'POST' && !id) {
+      const got = await takeRequest(who, typeof body.request === 'string' ? body.request : '', name, { ticketRef: typeof body.ticket === 'string' && body.ticket.trim() ? body.ticket.trim() : undefined });
+      return runView(name, who, loadRun(project.dir, got.run.id), true);
+    }
+
     if (kind !== 'runs') throw new HttpError(404, 'No such address.');
 
     if (!id && method === 'GET') {
+      const mine = query.get('mine') === '1';
       const runs = listRunIds(project.dir)
         .map((rid) => loadRun(project.dir, rid))
-        .filter((run) => !denied(cfg, who, 'view', run.line))
+        .filter((run) => (run.createdBy === who.user || !denied(cfg, who, 'view', run.line)) && (!mine || run.createdBy === who.user))
         .reverse()
         .slice(0, Number(query.get('limit')) || 200);
       return {
@@ -322,9 +446,13 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
         ticket = got.ticket;
         request = ticketRequest(got.ticket, got.body, request);
       }
+      if (body.priority !== undefined && !isPriority(body.priority)) throw new HttpError(400, 'priority must be "high", "normal" or "low"');
+      // Anyone could call their own work urgent, so "high" is for people who may sign work off.
+      if (body.priority === 'high') must(who, 'approve', line);
       const run = startRun({
         ...runSetup(project, line),
         request,
+        priority: body.priority as Priority | undefined,
         params: (body.params as Record<string, string>) ?? {},
         host: by === 'me',
         hostHarness: by === 'me' ? 'remote' : undefined,
@@ -388,10 +516,34 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
         );
         return after();
       }
+      case 'priority': {
+        must(who, 'approve', run.line);
+        if (!isPriority(body.priority)) throw new HttpError(400, 'priority must be "high", "normal" or "low"');
+        // A run that is queued or being worked on is held in memory by the engine; change that copy too.
+        const held = active.get(`${name}/${run.id}`)?.run;
+        for (const r of held ? [held] : [run]) {
+          r.priority = body.priority === 'normal' ? undefined : body.priority;
+          saveRun(r);
+        }
+        logEvent(run, { type: 'run.priority', actor: who.user, data: { priority: body.priority } });
+        pump(name);
+        return after();
+      }
       case 'cancel': {
-        must(who, 'run', run.line);
+        // People may withdraw their own request.
+        if (run.createdBy !== who.user) must(who, 'run', run.line);
         const job = active.get(`${name}/${run.id}`);
-        if (job) {
+        if (job && !job.started) {
+          // Still waiting for its turn: let it through so that it stops at once instead of when a place frees up.
+          const q = queueOf(name);
+          const w = q.waiting.find((x) => x.key === `${name}/${run.id}`);
+          job.abort.abort();
+          if (w) {
+            q.waiting.splice(q.waiting.indexOf(w), 1);
+            w.go();
+          }
+          await Promise.race([job.done, sleep(8000)]);
+        } else if (job) {
           // Stop the agent or command in flight; the engine then records the run as cancelled.
           job.abort.abort();
           await Promise.race([job.done, sleep(8000)]);
@@ -423,15 +575,97 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       launch: (run, work) => launch(name, openProject(run.projectDir), who.user, run, work),
       canWork: (deps) => Object.keys(deps.specs).some((id) => isAllowed(deps.cfg, id) && deps.installed(id)),
       deps: (project, run) => depsOf(name, project, run, who.user),
+      request: async (text, ticket) => (await takeRequest(who, text, name, { ticketRef: ticket })).run,
     };
   }
 
   // ------------------------------------------------------------ approvals from Slack
 
-  async function slackActions(raw: string, headers: http.IncomingHttpHeaders): Promise<unknown> {
+  /** Who a Slack user is on this server. With `requests_from: anyone`, an unlisted member of the workspace is a requester. */
+  function slackPerson(slackUser: string): Identity | undefined {
+    const person = cfg.slack?.users?.[slackUser];
+    if (person) return known(cfg, person, 'slack');
+    if (slackUser && cfg.slack?.requests_from === 'anyone') return { user: `slack:${slackUser}`, role: 'requester', groups: [], via: 'slack' };
+    return undefined;
+  }
+
+  function slackSecret(): string {
     const s = cfg.slack;
     const signingSecret = s?.signing_secret_env ? env[s.signing_secret_env] : undefined;
-    if (!s || !signingSecret) throw new HttpError(404, 'Slack approvals are not set up on this server.');
+    if (!s || !signingSecret) throw new HttpError(404, 'Slack is not set up on this server.');
+    return signingSecret;
+  }
+
+  /**
+   * A slash command (for example `/asm the export gives an empty file`) puts a request in
+   * the inbox in the sender's name. With several projects, `/asm shop: ...` says which.
+   */
+  async function slackCommand(raw: string, headers: http.IncomingHttpHeaders): Promise<unknown> {
+    if (!verifySlack(slackSecret(), String(headers['x-slack-request-timestamp'] ?? ''), raw, String(headers['x-slack-signature'] ?? ''))) {
+      throw new HttpError(401, 'This request is not signed by Slack.');
+    }
+    const form = new URLSearchParams(raw);
+    const say = (text: string) => ({ response_type: 'ephemeral', text });
+    const slackUser = form.get('user_id') ?? '';
+    const who = slackPerson(slackUser);
+    if (!who) return say(`Your Slack account (${slackUser}) is not linked to anyone on the assembly-line server. Ask an admin to add it under slack.users, or to set slack.requests_from to "anyone".`);
+    let text = (form.get('text') ?? '').trim();
+    const named = /^([a-z0-9][a-z0-9_-]*):\s+/.exec(text);
+    const into = named && cfg.projects.some((p) => p.name === named[1]) ? named[1] : undefined;
+    if (into) text = text.slice(named![0].length).trim();
+    const command = form.get('command') || '/asm';
+    if (!text || text === 'help') {
+      return say(`Say what you need, for example: \`${command} the export button downloads an empty file\`. It is sorted to the right line, and you are told here when it needs you and when it is done.${cfg.projects.length > 1 ? ` Projects: ${cfg.projects.map((p) => p.name).join(', ')} (start with \`<project>:\` to pick one).` : ''}`);
+    }
+    try {
+      const got = await takeRequest(who, text, into);
+      return say(`Got it. It is being sorted now${got.url ? `: <${got.url}|${got.run.id}>` : ` as run ${got.run.id}`}. You will be told in the team's channel when it needs you and when it is done.`);
+    } catch (e) {
+      if (e instanceof HttpError || e instanceof UserError) return say(`That did not work: ${e.message}`);
+      throw e;
+    }
+  }
+
+  /**
+   * GitHub tells this address about issues. A new issue (or one given the configured
+   * label) becomes a request in the inbox, with the issue attached, so progress is
+   * reported back on the issue.
+   */
+  async function githubWebhook(raw: string, headers: http.IncomingHttpHeaders): Promise<unknown> {
+    const g = cfg.github;
+    const hookSecret = g?.webhook_secret_env ? env[g.webhook_secret_env] : undefined;
+    if (!g || !hookSecret) throw new HttpError(404, 'GitHub issues are not set up on this server.');
+    if (!verifyGithub(hookSecret, raw, String(headers['x-hub-signature-256'] ?? ''))) throw new HttpError(401, "This delivery is not signed with the webhook's secret.");
+    const event = String(headers['x-github-event'] ?? '');
+    if (event === 'ping') return { ok: true };
+    if (event !== 'issues') return { ignored: `"${event}" events are not used; send "issues" only` };
+    const body = JSON.parse(raw) as {
+      action?: string;
+      label?: { name?: string };
+      issue?: { number?: number; title?: string; body?: string | null; html_url?: string; user?: { login?: string }; labels?: { name?: string }[]; pull_request?: unknown };
+      repository?: { full_name?: string };
+    };
+    const issue = body.issue;
+    const repo = body.repository?.full_name;
+    if (!issue?.number || !repo || issue.pull_request) return { ignored: 'not an issue' };
+    const wanted = g.label
+      ? (body.action === 'labeled' && body.label?.name === g.label) || (body.action === 'opened' && (issue.labels ?? []).some((l) => l.name === g.label))
+      : body.action === 'opened';
+    if (!wanted) return { ignored: g.label ? `only issues given the label "${g.label}" are taken` : 'only new issues are taken' };
+    const into = g.repos?.[repo] ?? g.project;
+    const box = inboxOf(into);
+    const ref = `${repo}#${issue.number}`;
+    // GitHub sends a delivery again when it gets no answer in time; one issue is one request.
+    const before = listRunIds(box.project.dir).map((id) => loadRun(box.project.dir, id)).find((r) => r.origin === 'inbox' && r.ticket?.kind === 'github' && r.ticket.ref === ref);
+    if (before) return { id: before.id, already: true };
+    const ticket: Ticket = { kind: 'github', ref, title: issue.title ?? ref, url: issue.html_url };
+    const who: Identity = { user: `github:${issue.user?.login ?? 'someone'}`, role: 'requester', groups: [], via: 'token' };
+    const got = await takeRequest(who, ticketRequest(ticket, issue.body ?? '', ''), box.name, { ticket });
+    return { id: got.run.id, url: got.url };
+  }
+
+  async function slackActions(raw: string, headers: http.IncomingHttpHeaders): Promise<unknown> {
+    const signingSecret = slackSecret();
     if (!verifySlack(signingSecret, String(headers['x-slack-request-timestamp'] ?? ''), raw, String(headers['x-slack-signature'] ?? ''))) {
       throw new HttpError(401, 'This request is not signed by Slack.');
     }
@@ -444,8 +678,7 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       view?: { callback_id?: string; private_metadata?: string; state?: { values?: Record<string, Record<string, { value?: string }>> } };
     };
     const slackUser = payload.user?.id ?? '';
-    const person = s.users?.[slackUser];
-    const who = person ? known(cfg, person, 'slack') : undefined;
+    const who = slackPerson(slackUser);
     const answer = async (text: string) => {
       if (!payload.response_url) return;
       await fetch(payload.response_url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ response_type: 'ephemeral', replace_original: false, text }), signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
@@ -458,7 +691,7 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     const refusal = (run: RunState): string | undefined => {
       if (!who) return `Your Slack account (${slackUser}) is not linked to anyone on the assembly-line server. Ask an admin to add it under slack.users.`;
       if (run.status !== 'awaiting-approval') return `This run is no longer waiting for a decision (it is ${run.status}).`;
-      const no = denied(cfg, who, 'view', run.line) ?? deniedDecision(cfg, who, run);
+      const no = (run.createdBy === who.user ? undefined : denied(cfg, who, 'view', run.line)) ?? deniedDecision(cfg, who, run);
       return no ? `Not allowed: ${no}.` : undefined;
     };
 
@@ -471,15 +704,18 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
         await launch(name, project, who!.user, run, (deps) => decide(run, deps, 'approve'));
         await answer(`Approved by ${who!.user}. The run carries on.`);
       } else if (action?.action_id === 'asm_reject') {
+        // The same button answers a question the run asked and sends work back; the wording follows.
+        const asked = run.stations[currentStation(run)?.id ?? '']?.asked ?? [];
+        const word = asked.length ? 'Answer' : 'Send back';
         await slackApi(project.loaded.config, 'views.open', {
           trigger_id: payload.trigger_id,
           view: {
             type: 'modal',
             callback_id: 'asm_reject',
             private_metadata: action.value,
-            title: { type: 'plain_text', text: 'Send back' },
-            submit: { type: 'plain_text', text: 'Send back' },
-            blocks: [{ type: 'input', block_id: 'fb', label: { type: 'plain_text', text: 'What should change?' }, element: { type: 'plain_text_input', action_id: 'text', multiline: true } }],
+            title: { type: 'plain_text', text: word },
+            submit: { type: 'plain_text', text: word },
+            blocks: [{ type: 'input', block_id: 'fb', label: { type: 'plain_text', text: (asked.length ? asked.join(' ') : 'What should change?').slice(0, 1990) }, element: { type: 'plain_text_input', action_id: 'text', multiline: true } }],
           },
         }, env);
       }
@@ -522,9 +758,20 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     const project = projectOf(t.project);
     const line = resolveLine(t.line, project.ctx);
     const actor = `trigger:${t.name}`;
+    let request = [t.request?.trim(), said].filter(Boolean).join('\n\n');
+    let ticket;
+    // A ticket system's automation can name the ticket; progress is then reported on it.
+    if (typeof body.ticket === 'string' && body.ticket.trim()) {
+      const got = await fetchTicket(project.loaded.config, body.ticket.trim(), { env });
+      ticket = got.ticket;
+      request = ticketRequest(got.ticket, got.body, typeof body.request === 'string' ? [t.request?.trim(), body.request].filter(Boolean).join('\n\n') : (t.request?.trim() ?? ''));
+    }
+    if (body.priority !== undefined && !isPriority(body.priority)) throw new HttpError(400, 'priority must be "high", "normal" or "low"');
     const run = startRun({
       ...runSetup(project, line),
-      request: [t.request?.trim(), said].filter(Boolean).join('\n\n'),
+      request,
+      ticket,
+      priority: body.priority as Priority | undefined,
       params: { ...(t.params ?? {}) },
       auto: project.loaded.config.autonomy === 'auto',
       actor,
@@ -597,6 +844,14 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       if (url.pathname === '/connect/slack/actions' && method === 'POST') {
         const out = await slackActions(await readBody(req), req.headers);
         return out === undefined ? send(res, 200, '', 'text/plain') : send(res, 200, out);
+      }
+
+      if (url.pathname === '/connect/slack/command' && method === 'POST') {
+        return send(res, 200, await slackCommand(await readBody(req), req.headers));
+      }
+
+      if (url.pathname === '/connect/github/webhook' && method === 'POST') {
+        return send(res, 200, await githubWebhook(await readBody(req), req.headers));
       }
 
       if (parts[0] === 'trigger' && parts[1] && parts.length === 2) {

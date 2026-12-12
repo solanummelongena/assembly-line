@@ -57,13 +57,13 @@ const span = (ms) => (!ms ? '' : ms < 60000 ? `${Math.round(ms / 1000)} s` : ms 
 const firstLine = (text) => String(text || '').split('\n')[0];
 
 function pill(run) {
-  if (run.status === 'done') return h('span', { class: 'pill go' }, run.children && run.children.length ? 'Handed on' : 'Done');
+  if (run.status === 'done') return h('span', { class: 'pill go' }, run.same_as ? 'Already covered' : run.children && run.children.length ? 'Handed on' : run.merged_into ? 'Merged' : 'Done');
   if (run.status === 'failed') return h('span', { class: 'pill stop' }, 'Failed');
   if (run.status === 'cancelled') return h('span', { class: 'pill' }, 'Cancelled');
   if (run.status === 'awaiting-approval') return h('span', { class: 'pill wait' }, run.asked && run.asked.length ? 'Needs an answer' : 'Needs sign-off');
   if (run.status === 'awaiting-host') return h('span', { class: 'pill wait' }, 'Waiting for its session');
   if (run.interrupted) return h('span', { class: 'pill stop' }, 'Interrupted');
-  if (run.queued) return h('span', { class: 'pill' }, 'Queued');
+  if (run.queued) return h('span', { class: 'pill' }, run.queue ? `Queued · ${run.queue.position} of ${run.queue.waiting}` : 'Queued');
   return h('span', { class: 'pill work' }, 'Working');
 }
 
@@ -161,8 +161,32 @@ async function show() {
 
 // ---------------------------------------------------------------- runs board
 
+async function sendRequest(project) {
+  const ui = state.ui;
+  const text = (ui.ask || '').trim();
+  if (!text) { toast('Say what you need first.', true); document.getElementById('ask').focus(); return; }
+  if (ui.busy) return;
+  ui.busy = true;
+  try {
+    const run = await api('POST', `/projects/${encodeURIComponent(project)}/requests`, { request: text });
+    ui.ask = '';
+    toast('Sent. It is being sorted to the right line.');
+    location.hash = link(project, 'runs', run.id);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    ui.busy = false;
+    state.drawn = '';
+    show();
+  }
+}
+
 async function boardPage(project) {
-  const { runs } = await api('GET', `/projects/${encodeURIComponent(project)}/runs`);
+  const ui = state.ui;
+  if (ui.mine === undefined) ui.mine = localStorage.getItem('asm.mine') === '1';
+  const all = (await api('GET', `/projects/${encodeURIComponent(project)}/runs`)).runs;
+  const runs = ui.mine ? all.filter((r) => r.mine) : all;
+  const pick = (mine) => () => { ui.mine = mine; localStorage.setItem('asm.mine', mine ? '1' : '0'); state.drawn = ''; show(); };
   const groups = [
     { title: 'Needs a person', cls: 'col needs', empty: 'Nothing is waiting on anyone.', test: (r) => r.status.startsWith('awaiting') || r.interrupted },
     { title: 'In progress', cls: 'col', empty: 'No runs are being worked on.', test: (r) => r.status === 'running' && !r.interrupted },
@@ -170,11 +194,22 @@ async function boardPage(project) {
     { title: 'Stopped', cls: 'col', empty: 'No failed or cancelled runs.', test: (r) => r.status === 'failed' || r.status === 'cancelled' },
   ];
   const minute = Math.floor(Date.now() / 60000);
-  draw(JSON.stringify([runs, minute]), () => [
+  draw(JSON.stringify([runs, minute, ui.mine, state.me.may_request, state.me.may_start]), () => [
     h('div', { class: 'head' },
-      h('div', {}, h('h1', {}, 'Runs'), h('p', { class: 'meta' }, `${runs.length} in ${project}`)),
-      h('a', { class: 'btn primary', href: link(project, 'lines') }, 'Start a run'),
+      h('div', {}, h('h1', {}, 'Runs'), h('p', { class: 'meta' }, `${runs.length} ${ui.mine ? 'of yours ' : ''}in ${project}`)),
+      h('div', { class: 'actions tight' },
+        h('div', { class: 'seg', role: 'group', 'aria-label': 'Whose runs to show' },
+          h('button', { 'aria-pressed': String(!ui.mine), onclick: pick(false) }, 'Everyone'),
+          h('button', { 'aria-pressed': String(!!ui.mine), onclick: pick(true) }, 'Mine')),
+        state.me.may_start ? h('a', { class: state.me.may_request ? 'btn' : 'btn primary', href: link(project, 'lines') }, 'Start a run on a line') : null,
+      ),
     ),
+    state.me.may_request ? h('section', { class: 'panel ask' },
+      h('label', { for: 'ask' }, h('b', {}, 'What do you need?')),
+      h('p', { class: 'muted' }, 'A feature, a bug, a document, anything. It is sorted to the line that handles it, and you are asked only if something is unclear.'),
+      h('textarea', { id: 'ask', placeholder: 'For example: the export button on the reports page downloads an empty file.', value: ui.ask || '', oninput: (e) => { ui.ask = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) sendRequest(project); } }),
+      h('div', { class: 'actions' }, h('button', { class: 'primary', onclick: () => sendRequest(project) }, 'Send request')),
+    ) : null,
     h('div', { class: 'board' }, groups.map((g) => {
       const mine = runs.filter(g.test);
       return h('section', { class: g.cls },
@@ -182,7 +217,7 @@ async function boardPage(project) {
         mine.length ? mine.slice(0, 40).map((r) => h('a', { class: 'card', href: link(project, 'runs', r.id) },
           h('p', { class: 'title' }, firstLine(r.request)),
           h('p', { class: 'sub' }, h('span', {}, r.line), r.status !== 'done' && r.station ? h('span', {}, `at ${r.station}`) : null, h('span', {}, r.created_by), when(r.updated_at), r.cost_usd !== undefined ? h('span', {}, money(r.cost_usd)) : null),
-          h('p', { class: 'at' }, pill(r)),
+          h('p', { class: 'at' }, pill(r), r.priority && r.priority !== 'normal' && !['done', 'failed', 'cancelled'].includes(r.status) ? h('span', { class: `pill ${r.priority === 'high' ? 'wait' : ''}` }, r.priority === 'high' ? 'High priority' : 'Low priority') : null),
         )) : h('p', { class: 'empty' }, g.empty),
       );
     })),
@@ -242,22 +277,27 @@ function nextPanel(project, run) {
     );
   }
   const retry = (label, body) => run.may_run ? h('button', { class: 'primary', onclick: () => act(project, run, 'retry', body, 'Picked back up.') }, label) : null;
-  const stop = run.may_run ? h('button', { class: 'danger', onclick: () => { if (confirm('Cancel this run? Work in flight is stopped.')) act(project, run, 'cancel', {}, 'Cancelled.'); } }, 'Cancel run') : null;
+  const stop = run.may_run || run.mine ? h('button', { class: 'danger', onclick: () => { if (confirm('Cancel this run? Work in flight is stopped.')) act(project, run, 'cancel', {}, 'Cancelled.'); } }, 'Cancel run') : null;
   if (run.status === 'failed') return h('section', { class: 'panel next stop' }, h('h2', {}, 'Failed'), h('p', {}, run.failure || 'See the activity below.'), h('div', { class: 'actions' }, retry('Retry from the failed station', {})));
   if (run.status === 'cancelled') return h('section', { class: 'panel next' }, h('h2', {}, 'Cancelled'), h('p', {}, 'Nothing more will happen unless someone picks it back up.'), h('div', { class: 'actions' }, retry('Pick it back up', {})));
   if (run.status === 'done') {
     const kids = run.children || [];
     const branch = run.checkout && run.checkout.branch;
-    return h('section', { class: 'panel next go' }, h('h2', {}, kids.length ? 'Done: handed on' : 'Done'),
-      kids.length
-        ? h('p', {}, 'The work carries on in ', kids.map((c, i) => [i ? ', ' : '', h('a', { href: link(project, 'runs', c.run) }, `the run on ${c.line}`)]), '.')
-        : h('p', {}, 'Every station finished. What it produced is listed under Artifacts.'),
-      branch ? h('p', {}, 'Its changes are on the branch ', h('b', { class: 'mono' }, branch), `${run.checkout.commits ? ` (${run.checkout.commits} commit${run.checkout.commits === 1 ? '' : 's'})` : ''}. Nothing was merged.`) : null);
+    const same = run.same_as;
+    return h('section', { class: 'panel next go' }, h('h2', {}, same ? 'Already being worked on' : kids.length ? 'Done: handed on' : 'Done'),
+      same
+        ? h('p', {}, 'An earlier request covers this one, so no new run was started. Follow ', h('a', { href: link(project, 'runs', same.run) }, `the run on ${same.line}`), '. It lists whoever sent this request under "Also asked for by", and where Slack is connected they are mentioned when it ends.')
+        : kids.length
+          ? h('p', {}, kids.length > 1 ? `The request was split into ${kids.length} pieces of work. They carry on in ` : 'The work carries on in ', kids.map((c, i) => [i ? ', ' : '', h('a', { href: link(project, 'runs', c.run) }, `the run on ${c.line}`)]), '.')
+          : h('p', {}, 'Every station finished. What it produced is listed under Artifacts.'),
+      run.merged_into
+        ? h('p', {}, 'Its changes are merged into ', h('b', { class: 'mono' }, run.merged_into), '.')
+        : branch ? h('p', {}, 'Its changes are on the branch ', h('b', { class: 'mono' }, branch), `${run.checkout.commits ? ` (${run.checkout.commits} commit${run.checkout.commits === 1 ? '' : 's'})` : ''}. ${run.not_merged ? `Not merged: ${run.not_merged}.` : 'Nothing was merged.'}`) : null);
   }
   if (run.status === 'awaiting-host') return h('section', { class: 'panel next' }, h('h2', {}, 'Waiting for its session'), h('p', {}, 'This run is driven from an agent session or chat app, which does the agent stations itself. It is waiting for that session at ', h('b', { class: 'mono' }, run.station), '.'), h('div', { class: 'actions' }, stop));
   if (run.interrupted) return h('section', { class: 'panel next stop' }, h('h2', {}, 'Interrupted'), h('p', {}, 'The server stopped while it was working on this run. Nothing is working on it now.'), h('div', { class: 'actions' }, retry('Resume', { force: true }), stop));
   return h('section', { class: 'panel next' }, h('h2', {}, run.queued ? 'Queued' : 'Working'),
-    h('p', {}, run.queued ? 'Waiting its turn: this project is working on as many runs as it is set to.' : ['The server is working at ', h('b', { class: 'mono' }, run.station || '…'), '. This page updates by itself.']),
+    h('p', {}, run.queued ? `Waiting its turn${run.queue ? `: number ${run.queue.position} of ${run.queue.waiting} in the queue` : ''}. The project is working on as many runs as it is set to; higher priority goes first.` : ['The server is working at ', h('b', { class: 'mono' }, run.station || '…'), '. This page updates by itself.']),
     h('div', { class: 'actions' }, stop));
 }
 
@@ -290,6 +330,11 @@ async function runPage(project, id) {
         h('p', { class: 'meta' }, pill(run), h('span', {}, `Line: ${run.line}`), h('span', {}, `Started by ${run.created_by}`), when(run.created_at),
           run.cost_usd !== undefined ? h('span', {}, `Cost so far ${money(run.cost_usd)}`) : null,
           run.parent ? h('a', { href: link(project, 'runs', run.parent.run) }, 'Sent here by intake') : null,
+          run.also_requested_by && run.also_requested_by.length ? h('span', {}, `Also asked for by ${run.also_requested_by.join(', ')}`) : null,
+          ['done', 'failed', 'cancelled'].includes(run.status) ? null : run.may_prioritise
+            ? h('label', { class: 'inline' }, 'Priority ', h('select', { id: 'priority', onchange: (e) => act(project, run, 'priority', { priority: e.target.value }, `Priority set to ${e.target.value}.`) },
+                ['high', 'normal', 'low'].map((p) => h('option', { value: p, selected: p === run.priority }, p))))
+            : run.priority !== 'normal' ? h('span', {}, `Priority ${run.priority}`) : null,
           run.checkout && run.checkout.branch && run.status !== 'done' ? h('span', {}, 'Branch ', h('span', { class: 'mono' }, run.checkout.branch)) : null,
           run.ticket ? (run.ticket.url && /^https?:/.test(run.ticket.url) ? h('a', { href: run.ticket.url, rel: 'noreferrer' }, `Ticket ${run.ticket.ref}`) : h('span', {}, `Ticket ${run.ticket.ref}`)) : null),
       ),

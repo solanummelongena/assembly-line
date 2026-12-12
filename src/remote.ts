@@ -26,6 +26,8 @@ export interface RemoteFlags {
   by?: string;
   ticket?: string;
   harness?: string;
+  priority?: string;
+  mine?: boolean;
 }
 
 export function remoteFile(): string {
@@ -96,8 +98,11 @@ const REMOTE_HELP = `asm remote - the same commands, on a shared server
 
   asm remote projects
   asm remote line list | line show <line>
-  asm remote run <line> "<request>" [--param k=v] [--ticket <ref>] [--by server|me]
-  asm remote status [<run>] [--all]        asm remote log [<run>]
+  asm remote request "<what you need>" [--ticket <ref>]
+                                           put a request in the shared inbox; it is sorted to the right line
+  asm remote run <line> "<request>" [--param k=v] [--ticket <ref>] [--by server|me] [--priority high|normal|low]
+  asm remote status [<run>] [--all] [--mine]
+  asm remote log [<run>]                   asm remote priority <run> high|normal|low
   asm remote watch [<run>]                 follow a run until it needs someone or ends
   asm remote approve [<run>] [--note ...]  asm remote reject [<run>] --feedback "..."
   asm remote station show [<run>]          asm remote station done [<run>] --output name=file
@@ -127,18 +132,27 @@ export async function remote(args: string[], flags: RemoteFlags, say: (line: str
       if (rest[0] === 'show' && rest[1]) return show(await request(s, 'GET', `${base}/lines/${rest[1].split('/').map(encodeURIComponent).join('/')}`));
       return show(await request(s, 'GET', `${base}/lines`));
     }
+    case 'request': {
+      const text = rest.join(' ').trim();
+      if (!text && !flags.ticket) throw new UserError('Say what you need: asm remote request "<what you need>"');
+      return show(await request(s, 'POST', `${base}/requests`, { request: text, ticket: flags.ticket }));
+    }
+    case 'priority': {
+      if (!rest[0] || !rest[1]) throw new UserError('Use: asm remote priority <run> high|normal|low');
+      return show(await request(s, 'POST', `${runAt(rest[0])}/priority`, { priority: rest[1] }));
+    }
     case 'run': {
       if (!rest[0]) throw new UserError('Which line? See "asm remote line list".');
       if (flags.by && flags.by !== 'me' && flags.by !== 'server') throw new UserError('--by must be "server" or "me"');
       return show(
         await request(s, 'POST', `${base}/runs`, {
           line: rest[0], request: rest.slice(1).join(' '), params: pairs(flags.param, '--param'),
-          stations_by: flags.by ?? 'server', ticket: flags.ticket, harness: flags.harness,
+          stations_by: flags.by ?? 'server', ticket: flags.ticket, harness: flags.harness, priority: flags.priority,
         }),
       );
     }
     case 'status':
-      return show(await request(s, 'GET', flags.all ? `${base}/runs` : runAt(rest[0])));
+      return show(await request(s, 'GET', flags.mine ? `${base}/runs?mine=1` : flags.all ? `${base}/runs` : runAt(rest[0])));
     case 'log':
       return show(await request(s, 'GET', `${runAt(rest[0])}/log`));
     case 'watch': {

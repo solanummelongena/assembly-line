@@ -106,8 +106,9 @@ stations:
 Station fields: `id`, `name`, `kind` (`agent`, `shell`, `human`, `line`, `handoff`), `role`,
 `instructions` or `prompt` (a Markdown file), `inputs`, `outputs`, `workspace`, `run`,
 `line` + `with`, `gate` (`approval`, `required-approval`, `when-asked`), `verdict`,
-`independent`, `on_fail`, `timeout_minutes`, `locked`, `reviewers` + `pass`, `each`,
-`variants`, `skills`, `route` + `allow`.
+`independent`, `on_fail`, `timeout_minutes`, `locked`, `reviewers` + `pass`, `each` +
+`at_once`, `parallel`, `recheck`, `variants`, `skills`, `route` + `allow`. At the top of
+a line file: `description`, `params`, `extends`, `priority` and `checkout`.
 
 `asm line show <line>` prints the resolved stations; `asm line validate` checks every line
 in the project, including that each input is produced by an earlier station.
@@ -129,6 +130,36 @@ Each reviewer gets the same packet and cannot see the others. Where routing give
 reviewer role more than one usable harness, the reviewers are spread across them. The
 individual reviews and the tally are combined into the station's output.
 When a session is driving the run itself (`--host`), it does a single review.
+
+### Stations at the same time
+
+Give stations that sit next to each other the same `parallel` name and they are worked on
+at once. The run moves on when all of them have passed.
+
+```yaml
+  - id: lint
+    run: npm run lint
+    parallel: checks
+    on_fail: { goto: build }
+  - id: tests
+    run: npm test
+    parallel: checks
+    on_fail: { goto: build }
+  - id: security
+    role: reviewer
+    verdict: true
+    parallel: checks
+    outputs: [security.md]
+    on_fail: { goto: build }
+```
+
+If one of them sends the work back, the whole group is done again after the fix, because
+the fix may have changed what the others looked at. If one fails outright, the run fails
+once the others have finished. `asm line validate` refuses a group that could not safely
+be done at once: the stations must be agent or shell stations with no gate, none may read
+a file another one writes, they may only send work back to a station before the group,
+and at most one may change project files. When your own session drives the run
+(`--host`), the stations go one after another.
 
 ### One dispatch per plan step
 
@@ -159,6 +190,27 @@ station's output. If a run stops part way, `asm retry` carries on at the step th
 failed. Work that a check or reviewer sends back is fixed in a single dispatch with the
 feedback. With no step list in the artifact, or when a session is driving the run itself
 (`--host`), the station runs once as usual.
+
+**Steps at the same time.** Add `at_once: 3` (up to 8) to the station and steps that do
+not depend on each other are done together. The plan says what depends on what:
+
+````markdown
+```steps
+- title: Add percentOff
+- title: Add addTax
+  after: []            # needs no earlier step
+- title: Export both from index.js
+  after: [1, 2]        # needs steps 1 and 2
+```
+````
+
+A step with no `after` waits for the step before it, so a plan that says nothing is done
+in order as before. When the steps change files and the run has
+[a checkout of its own](#a-checkout-per-run), each step works in its own copy of that
+checkout, and the copies are merged back in order. Two steps that changed the same lines
+are not merged blindly: the later one is done again on top of the first. In the shared
+project folder, steps that change files stay one after another; read-only steps still go
+at once. `starter/software-feature` builds with `at_once: 3`.
 
 ### Different wording per model
 
@@ -228,9 +280,12 @@ limits:
   project, on a branch named `asm/<run id>`. Your own folder and branch are not touched.
 - The run's state (artifacts, log) still lives in your project's `.assembly-line/runs`,
   so `asm status --all` and the server's board show every run in one place.
-- When the run is done, anything it left uncommitted is committed to its branch and the
-  checkout is removed. The run then tells you the branch and the commands to review and
-  merge it. Nothing is merged for you. A run that changed no files leaves no branch.
+- Each station that changes files leaves its work as a commit on that branch, and every
+  later station is told which commit the run started from, so a reviewer can see the
+  whole change with one `git diff`.
+- When the run is done the checkout is removed. The run then tells you the branch and the
+  commands to review and merge it, unless you asked for it to be merged (below). A run
+  that changed no files leaves no branch.
 - A failed or cancelled run keeps its checkout so you can look, fix and `asm retry`.
   `asm checkout list` shows what is on disk; `asm checkout clean` removes checkouts of
   finished and cancelled runs (add `--failed` for failed ones) and keeps their work on
@@ -241,11 +296,54 @@ limits:
 project folder are still worked on one at a time. From the command line, each `asm run`
 is its own process, so start as many as you like in separate terminals.
 
-Good to know: a line can opt out with `checkout: shared` at the top of its file (the
-intake line does, since sorting changes no files). Branches are local; pushing and pull
+Good to know: a line can opt out with `checkout: shared` at the top of its file, or with
+`checkout: none` when it changes no files at all (the intake line does). A line with
+`checkout: none` never waits behind other work on the server. Branches are local; pushing and pull
 requests are what `starter/software-feature-pr` adds. When your own agent session drives
 the run (`--host`), the work packet tells it to work in the run's checkout, and your
 harness may ask before editing files there.
+
+### Keeping up with the main branch, and merging
+
+While a run works, other work lands on the branch it started from. Two settings deal with
+that:
+
+```yaml
+# .assembly-line/config.yaml
+checkout:
+  mode: per-run
+  update: true        # before a run finishes, merge in what landed on the branch it started from
+  when_done: merge    # then move that branch up to the run's work (default: branch = leave it to you)
+```
+
+With `update: true`, when the last station has passed (and its sign-off given), the run
+merges the branch it started from into its own branch.
+
+- **Nothing new there:** the run finishes as usual.
+- **It merged cleanly:** the checks are run again on the merged result. Those are the
+  shell stations after the last station that changes files which have an `on_fail` (mark
+  any other station with `recheck: true`). A check that now fails sends the work back to
+  the builder like any failed check, and the run comes round again.
+- **It clashed:** the merge is left open with the usual conflict markers and the builder
+  is sent back to settle them, with the list of files. Once no markers are left the merge
+  is finished and the checks run again. A line with no station that changes files fails
+  with the commands to settle it by hand, after which `asm retry` carries on.
+
+This is tried at most three times per run, so two busy branches cannot keep a run going
+round for ever.
+
+With `when_done: merge` (which turns `update` on), the branch the run started from is then
+moved up to the run's work. It is only ever a fast-forward: if that branch moved again in
+the meantime, or its folder has uncommitted changes in the way, nothing is forced, the
+run still finishes, and it tells you the branch was not merged and why. Use a
+`required-approval` gate on the last station if a person must agree before anything lands.
+
+For a run that finished earlier: `asm checkout update <run>` brings its branch up to date,
+and `asm checkout update <run> --merge` also lands it. Both stop at a clash and tell you
+the files.
+
+Only the local branch is followed. Fetching from a remote first, and pull requests, are
+not part of this; `starter/software-feature-pr` opens a pull request instead.
 
 ### Intake: one front door
 
@@ -271,6 +369,15 @@ the server it shows up on the board like any other.
   whose action led to it may start that line themselves. A trigger may point at intake,
   so alerts and tickets are sorted too.
 
+- **Several things in one request** become several runs. When a request asks for things
+  that belong on different lines (a bug and a feature, say), the sorter writes one entry
+  per piece, each with its own wording, and each becomes a run of its own (six at most).
+  If any one of them cannot be started, none is, and the sorter is told why.
+- **Something already being worked on** is not started twice. Intake looks at the runs
+  that are open (`asm status --open`), and when the request is the same as one of them it
+  points to that run instead. The existing run records who else asked, the web page shows
+  "Also asked for by", and the person is told where their request went.
+
 It is built from two pieces any line can use. A station with `gate: when-asked` stops for
 a person only if its output has a line starting with `ASK:`. A `kind: handoff` station
 reads a route another station wrote and starts a run on the line it names:
@@ -278,7 +385,8 @@ reads a route another station wrote and starts a run on the line it names:
 ```yaml
   - id: sort
     role: planner
-    outputs: [route.md]        # ends with a ```route block: line, request, params
+    outputs: [route.md]        # ends with a ```route block: line, request, params;
+                               # or runs: [ ... ] for several; or same_as: <run id>
     gate: when-asked
     instructions: Pick the line for this request ...
   - id: start
@@ -577,6 +685,14 @@ Supported harnesses, and how each adapter was checked:
 | Cursor Cloud | yes, over its API | n/a | written from the published v0 API reference and tested against a local stand-in; **not run against the live service** |
 | Antigravity | no | skill in `.agents/skills` | n/a |
 
+**Agents often may not run commands.** A harness launched without a person watching
+refuses what its own permission settings do not allow: Claude Code, for example, lets a
+station edit files but turns down `npm test` unless the project's `.claude/settings.json`
+allows it. So do not rely on an agent to run your checks. Put each check in a shell
+station (`run: npm test`); the line runs it itself, and every later station's work packet
+lists the checks that have passed, with the command and where its output is, so a
+reviewer does not have to take anyone's word or run it again.
+
 Adapters are data. If a CLI changes its flags, or you use one that is not listed, define
 it in config without touching code:
 
@@ -619,7 +735,9 @@ server stops mid-run, the run shows as interrupted and can be resumed.
 | `header` | your single sign-on proxy sets a header (`x-forwarded-email` by default) and the server trusts it only from `auth.trusted_proxies`; tokens still work for the CLI and chat apps |
 | `none` | no sign-in; the server answers only on the machine it runs on |
 
-**What you may do.** Roles are `viewer`, `runner`, `approver`, `admin`. Rules narrow that
+**What you may do.** Roles are `viewer`, `requester`, `runner`, `approver`, `admin`. A
+requester may send requests to [the shared inbox](#a-shared-inbox-for-everyone) and follow
+their own, but not pick a line or approve anything. Rules narrow that
 by line and group (groups come from `users.<name>.groups` or the proxy's groups header):
 
 ```yaml
@@ -638,8 +756,8 @@ separate_approver: true         # a required sign-off cannot come from whoever s
 People who may not see a line do not see its runs, artifacts or stats either.
 
 **From your own machine.** `asm login <address> --token <token>`, then the usual commands
-with `remote` in front: `asm remote run`, `status`, `watch`, `approve`, `reject`,
-`artifact`, `log`, `retry`, `cancel`, `stats`, `lessons`. By default the server's agents
+with `remote` in front: `asm remote request`, `run`, `status`, `watch`, `approve`,
+`reject`, `artifact`, `log`, `retry`, `cancel`, `priority`, `stats`, `lessons`. By default the server's agents
 do the stations. `--by me` leaves them to you (`asm remote station show`, then
 `asm remote station done --output name=file`), which works for stations that produce
 documents but not for ones that change project files.
@@ -665,6 +783,88 @@ curl -X POST https://asm.example.com/trigger/latency-alert \
 Put the server behind HTTPS before using it beyond one machine; it does not terminate TLS
 itself.
 
+### A shared inbox for everyone
+
+Most people in a company should not have to know what a line is. They say what they need,
+and the factory sorts it.
+
+```yaml
+# server.yaml
+default_role: requester         # anyone the sign-on lets in may send requests
+inbox:
+  line: starter/intake          # the line every request goes to first (this is the default)
+  params: { lines: "bug-fix, software-feature, docs-*", guidance: "billing goes to payments-feature" }
+```
+
+What a person with the `requester` role gets:
+
+- **A box on the web page**: "What do you need?" and a Send button. No line to pick.
+- **From a terminal**: `asm remote request "Export downloads an empty file" [--ticket github:acme/shop#12]`.
+- **From a chat app** connected to the server's MCP address: the `send_request` tool.
+- **Their own requests**, and where each one went, under "Mine" on the board or
+  `asm remote status --mine`. They can withdraw a request of theirs.
+- **Questions come back to them.** When the sorter cannot tell where a request belongs it
+  asks, and the person who sent it may answer, on the page or in Slack. They cannot
+  approve anything else.
+
+The request is sorted by the inbox line, which starts the right line (or several, or
+points to a run that already covers it, see [Intake](#intake-one-front-door)). The run it
+starts belongs to the person who asked, so they can follow it, while approvals stay with
+the people whose role allows them. The inbox may start lines the requester could not
+start by hand; limit where requests can go with the `lines` parameter.
+
+**From Slack.** Add a slash command to your Slack app (for example `/factory`) with the
+request URL `<server>/connect/slack/command`. `/factory the export is empty since Tuesday`
+sends a request as the person who typed it, mapped through `slack.users` as for the
+buttons. With more than one project, start with its name: `/factory shop: ...`. To let
+people who are not listed send requests too, set `slack: { requests_from: anyone }`; they
+come in as `slack:<their id>` with the requester role and nothing more. Questions and the
+final result are posted with a mention of the person who asked.
+
+**From GitHub issues.** Point a repository webhook (content type JSON, "Issues" events) at
+`<server>/connect/github/webhook` and name its secret:
+
+```yaml
+# server.yaml
+github:
+  webhook_secret_env: GITHUB_WEBHOOK_SECRET
+  label: factory                # optional: only issues given this label; without it, every new issue
+  project: shop                 # which project they belong to (needed with more than one)
+  repos: [acme/shop]            # optional: refuse deliveries from other repositories
+```
+
+A new issue (or one given the label) becomes a request with the issue as its ticket, so
+the run comments on the issue when it waits for someone and when it ends. An issue that
+already has an open run is not started twice.
+
+**From anything else.** A [trigger](#shared-server) pointed at `starter/intake` takes a
+`request`, and optionally a `ticket` and a `priority`, in its body.
+
+### Who goes first
+
+Runs wait in one queue per project. The order is priority first (`high`, `normal`,
+`low`), then arrival.
+
+- A line can carry its own priority: `priority: high` at the top of a hotfix line.
+- An approver or admin can set it when starting a run (`asm remote run ... --priority high`,
+  or `asm run ... --priority high` locally) and change it while the run waits
+  (`asm remote priority <run> high`, or the selector on the run's page). Runs started by
+  intake keep the priority of the request.
+- The board and `asm remote status` show each waiting run's place in the queue.
+
+Limits keep one line or one person from taking every slot:
+
+```yaml
+# .assembly-line/config.yaml
+limits:
+  concurrent_runs: 3                     # runs with their own checkout worked on at once
+  per_line: { "docs-*": 1, "*": 2 }      # at most this many of a line at once (first match wins)
+  per_person: 2                          # at most this many started by one person at once
+```
+
+A run over a limit waits; it is not refused. Lines with `checkout: none`, such as intake,
+do not count against `concurrent_runs`, so sorting never waits behind building.
+
 ## Chat and tickets
 
 Secrets are named by environment variable in the config, never written into it.
@@ -679,7 +879,8 @@ connectors:
 ```
 
 - **Slack.** When a run reaches a gate or ends, a message goes to the channel. With a bot
-  token and a shared server the gate message has **Approve** and **Send back** buttons.
+  token and a shared server the gate message has **Approve** and **Send back** buttons
+  (**Answer** when the run is waiting with a question).
   Point the Slack app's interactivity URL at `<server>/connect/slack/actions`, and in
   `server.yaml` set `slack: { signing_secret_env: SLACK_SIGNING_SECRET, users: { U012AB: ben@example.com } }`.
   A click is checked against Slack's signature, mapped to that person, and held to the
@@ -692,8 +893,9 @@ connectors:
 A chat or ticket system being down never stops a run; the failure is recorded in the
 run's log.
 
-These connectors were written from each service's API reference and tested against local
-stand-ins. They have not been run against the live services.
+These connectors, the Slack command and the GitHub issues webhook were written from each
+service's API reference and tested against local stand-ins and signed test requests. They
+have not been run against the live services.
 
 ## Learning from what gets sent back
 
@@ -745,15 +947,17 @@ git and copied back to `runs/<id>/artifacts` after each station.
   (The two subagent files pstack ships are in `third_party/pstack/agents` for you to copy.)
 - Proposing improvements unprompted. Someone starts an improve run; nothing watches
   `asm lessons` and starts one.
-- Parallel stations. Several runs can go at once, but the stations inside one run still
-  go one after another.
-- Priorities and limits per line or person. Queued runs are taken first come, first
-  served, and the only limit is how many run at once per project.
-- Merging. A run with its own checkout ends with a branch; merging it, and sorting out
-  two runs that changed the same lines, is yours to do. A run also does not pick up
-  changes that land on the main branch while it works.
-- Intake does not split one request into several runs, or notice that two requests are
-  the same.
+- Following a remote. Updating and merging work on the local branch a run started from;
+  nothing fetches from or pushes to a remote first, and a merge is only ever a
+  fast-forward of that local branch.
+- Parallel work has limits: in a `parallel` group only one station may change files, and
+  plan steps that change files go at once only when the run has its own checkout.
+- Spotting a duplicate is the sorter's judgement over the list of open runs. It does not
+  compare against runs that are already finished, and it can miss or wrongly match.
+- A sign-up page for the inbox. People get in through your single sign-on proxy or a
+  token an admin makes; there is no self-service account creation.
+- Requests by email, Microsoft Teams, Jira or Linear webhooks. Slack, GitHub issues, the
+  web page, the command line, MCP and triggers are the ways in.
 - Cloud agents (Cursor Cloud) together with a checkout per run: not tried.
 - Scheduled runs. A trigger can be called by any scheduler (cron and `curl`), but the
   server has no clock of its own.
@@ -766,9 +970,10 @@ git and copied back to `runs/<id>/artifacts` after each station.
 - Cost for harnesses other than Claude Code works only where the harness reports token
   counts and you supply prices; the adapters for Codex, Gemini, pi and OpenCode do not
   read usage yet.
-- Not yet tried against the real thing: the Cursor CLI adapter, Cursor Cloud, Slack,
-  GitHub Issues, Jira, Linear, single sign-on behind a real proxy, and opening a pull
-  request on GitHub. Each is tested against a local stand-in.
+- Not yet tried against the real thing: the Cursor CLI adapter, Cursor Cloud, Slack
+  (messages, buttons and the slash command), GitHub Issues (comments and the webhook),
+  Jira, Linear, single sign-on behind a real proxy, and opening a pull request on GitHub.
+  Each is tested against a local stand-in.
 
 ## Development
 

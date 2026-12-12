@@ -1,0 +1,26 @@
+name: when one part of a split request cannot start, nothing starts until the route is fixed
+request: The export button downloads an empty file. Also, please add a dark mode.
+replies:
+  sort:
+    - |
+      ```route
+      runs:
+        - line: starter/software-feature
+          request: Add a dark mode to the settings page.
+        - line: starter/bug-fix
+          request: The export button downloads an empty file.
+      ```
+    - |
+      ```route
+      runs:
+        - line: starter/software-feature
+          request: Add a dark mode to the settings page.
+        - line: starter/bug-fix
+          request: The export button downloads an empty file.
+          params:
+            repro_command: npm test -- export
+      ```
+expect:
+  status: done
+  visits: { sort: 2, start: 2 }
+  started: [starter/software-feature, starter/bug-fix]

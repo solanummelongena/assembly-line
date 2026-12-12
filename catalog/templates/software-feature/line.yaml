@@ -1,5 +1,5 @@
 name: software-feature
-version: "1.1.0"
+version: "1.2.0"
 description: Take a feature or change from request to verified, independently reviewed code.
 audience: [engineering]
 params:
@@ -31,6 +31,9 @@ stations:
     # One dispatch per step of the plan. A step marked `role: mechanical` goes to
     # whichever model your routing gives that role, usually a cheaper one.
     each: plan.md
+    # Steps the plan marks as not depending on each other are done at the same time, up
+    # to this many, when the run works in its own checkout (checkout.mode: per-run).
+    at_once: 3
   - id: verify
     name: Run the checks
     run: "{{params.test_command}}"
@@ -40,7 +43,7 @@ stations:
     with:
       criteria: spec.md
       work: build-notes.md
-      subject: the code changes in the working tree (use `git diff` and `git status` to see them)
+      subject: the code changes this run made to the project (`git status` and `git diff` show them; when the run has its own branch, the rules below say which commit to compare with)
     on_fail: { goto: build, max_attempts: 3 }
   - id: deliver
     name: Write up the delivery

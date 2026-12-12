@@ -1,14 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import type { Config, HarnessSpec, HookEvent, HandoffRoute, ResolvedLine, RunCheckout, RunSkill, RunState, Station, StationState, Step, Target, Ticket, Usage } from './types.js';
-import { closeCheckout, reopenCheckout, mainProjectOf } from './checkout.js';
+import type { Config, HarnessSpec, HookEvent, HandoffRoute, Priority, ResolvedLine, RunCheckout, RunSkill, RunState, Station, StationState, Step, Target, Ticket, Usage } from './types.js';
+import { type StepTree, addStepTree, closeCheckout, commitAll, dropStepTree, landOnBase, landStep, mainProjectOf, reopenCheckout, syncWithBase } from './checkout.js';
 import { type Invoker } from './harness.js';
 import { instantiate, shellLogName } from './line.js';
 import { OWN_GROUP, stop, track } from './proc.js';
 import { type PacketExtras, buildPacket, capturesReply, parseAsks, parseRoute, parseSteps, parseVerdict, previousDir } from './packet.js';
 import { type RouteContext, resolveTargets } from './routing.js';
-import { artifactPath, artifactsDir, agentPath, collectArtifacts, logEvent, newRunId, packetPath, saveRun, spentSince, stageArtifacts, workDir } from './store.js';
+import { artifactPath, artifactsDir, agentPath, collectArtifacts, listRunIds, loadRun, logEvent, newRunId, packetPath, saveRun, spentSince, stageArtifacts, workDir } from './store.js';
 import { UserError, asmBinDir, exists, globMatch, money, nowIso, writeFile } from './util.js';
 
 export interface ShellOptions {
@@ -40,7 +40,9 @@ export interface EngineDeps {
    * Starts a new run on another line for a handoff station, and sees that it gets worked
    * on. Throws a UserError when the route cannot be followed (unknown line, missing parameter).
    */
-  handoff?: (parent: RunState, st: Station, route: HandoffRoute) => RunState | Promise<RunState>;
+  handoff?: (parent: RunState, st: Station, routes: HandoffRoute[]) => RunState[] | Promise<RunState[]>;
+  /** Looks up another run of the project by id, for a request that an open run already covers. Replaced in fixture tests. */
+  findRun?: (id: string) => RunState | undefined;
 }
 
 export interface StartOptions {
@@ -60,6 +62,8 @@ export interface StartOptions {
   checkout?: (runId: string) => RunCheckout | undefined;
   /** The run whose handoff station is starting this one. */
   parent?: { run: string; station: string };
+  priority?: Priority;
+  origin?: RunState['origin'];
 }
 
 /** Create a run. The line is copied into it, so later template changes do not affect it. */
@@ -90,6 +94,8 @@ export function startRun(opts: StartOptions): RunState {
     ...(opts.skills ? { skills: opts.skills } : {}),
     ...(checkout ? { checkout } : {}),
     ...(opts.parent ? { parent: opts.parent } : {}),
+    ...((opts.priority ?? opts.line.priority) && (opts.priority ?? opts.line.priority) !== 'normal' ? { priority: opts.priority ?? opts.line.priority } : {}),
+    ...(opts.origin ? { origin: opts.origin } : {}),
   };
   saveRun(run);
   logEvent(run, {
@@ -102,6 +108,42 @@ export function startRun(opts: StartOptions): RunState {
     },
   });
   return run;
+}
+
+// Stations of a parallel group each work on a view of the run: the same stations, feedback
+// and artifacts, but a position and status of their own, so one being sent back or failing
+// does not move the others. Only the run itself is ever written to disk.
+const realOf = new WeakMap<RunState, RunState>();
+
+function real(run: RunState): RunState {
+  return realOf.get(run) ?? run;
+}
+
+function viewOf(run: RunState, cursor: number): RunState {
+  const view = Object.create(run) as RunState;
+  view.cursor = cursor;
+  view.phase = 'work';
+  view.status = 'running';
+  view.failure = undefined;
+  realOf.set(view, real(run));
+  return view;
+}
+
+function persist(run: RunState): void {
+  saveRun(real(run));
+}
+
+/** Wait for every one to end, then pass on the first thing that went wrong. A cancellation comes first. */
+async function settleAll<T>(work: Promise<T>[]): Promise<T[]> {
+  const done = await Promise.allSettled(work);
+  const failed = done.filter((d): d is PromiseRejectedResult => d.status === 'rejected');
+  if (failed.length) throw failed.find((f) => f.reason instanceof Cancelled)?.reason ?? failed[0]!.reason;
+  return done.map((d) => (d as PromiseFulfilledResult<T>).value);
+}
+
+function clearSteps(ss: StationState): void {
+  ss.stepsDone = undefined;
+  ss.stepsFinished = undefined;
 }
 
 export function currentStation(run: RunState): Station | undefined {
@@ -231,10 +273,20 @@ async function finishWork(run: RunState, st: Station, deps: EngineDeps): Promise
   const ss = stateOf(run, st);
   ss.status = 'done';
   ss.endedAt = nowIso();
-  ss.stepsDone = undefined;
+  clearSteps(ss);
   delete run.feedback[st.id];
   logEvent(run, { type: 'station.done', station: st.id });
   deps.say?.(`  done: ${st.id}`);
+  // A run with its own checkout keeps each station's work as a commit on its branch, so that
+  // later stations see one consistent change. Not while a merge is waiting to be settled.
+  const c = run.checkout;
+  if (c && !c.closed && !c.conflicts?.length && st.kind === 'agent' && st.workspace === 'write' && exists(c.root)) {
+    try {
+      commitAll(c.root, `${run.line.name}: ${st.name ?? st.id}\n\nCommitted by assembly-line run ${run.id}.`);
+    } catch (e) {
+      deps.say?.(`  note: the work of ${st.id} could not be committed (${(e as Error).message.split('\n')[0]})`);
+    }
+  }
   ss.asked = undefined;
   if (st.gate === 'when-asked') {
     const asked = (st.outputs ?? []).flatMap((name) => (exists(artifactPath(run, name)) ? parseAsks(fs.readFileSync(artifactPath(run, name), 'utf8')) : []));
@@ -279,7 +331,7 @@ function sendBack(run: RunState, st: Station, deps: EngineDeps, text: string, go
     const s = stateOf(run, run.line.stations[i]!);
     s.status = 'pending';
     s.endedAt = undefined;
-    s.stepsDone = undefined;
+    clearSteps(s);
   }
   (run.feedback[gotoId] ??= []).push({ from, text });
   run.cursor = idx;
@@ -427,7 +479,8 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
     let allLimited = workers.length > 0;
     for (let i = 0; i < workers.length; i++) {
       const target = workers[i]!;
-      stageArtifacts(run, st.outputs);
+      const place = d.extras?.place;
+      stageArtifacts(run, st.outputs, place?.root);
       const packet = buildPacket(run, st, target, ss.attempts, d.feedback ?? [], d.extras);
       writeFile(packetPath(run, d.tag ? `${st.id}.${d.tag}` : st.id), packet);
       const meta = {
@@ -446,19 +499,19 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
       }
       stopIfCancelled(deps);
       const res = await deps.invoke({
-        harness: target.harness, spec, prompt: packet, cwd: cwdOf(run),
+        harness: target.harness, spec, prompt: packet, cwd: place?.cwd ?? cwdOf(run),
         workspace: st.workspace ?? 'read', model: target.model, timeoutMs,
         branch: `asm/${run.id}-${st.id.replace(/[^a-z0-9-]/gi, '-')}-${ss.attempts}${d.extras?.step ? `-${d.extras.step.index}` : ''}`,
         signal: deps.signal,
       });
-      collectArtifacts(run);
+      collectArtifacts(run, place?.root);
       const usage = priced(deps.cfg, target.model, res.usage);
       const spend = usage
         ? { costUsd: usage.costUsd, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, costEstimated: usage.estimated }
         : {};
       if (usage) {
         ss.cost = addUsage(ss.cost, usage);
-        run.cost = addUsage(run.cost, usage);
+        real(run).cost = addUsage(real(run).cost, usage);
       }
       if (res.ok) {
         logEvent(run, { type: 'harness.finished', station: st.id, data: { ...meta, ...spend, ok: true, exitCode: res.exitCode, durationMs: res.durationMs } });
@@ -504,15 +557,30 @@ function reviewsDir(run: RunState, st: Station): string {
   return path.join(artifactsDir(run), '.reviews', st.id);
 }
 
-/** Do an `each` station one step at a time, sending each step to the model its role calls for. */
+/**
+ * Do an `each` station step by step, sending each step to the model its role calls for.
+ * With `at_once`, steps the plan marks as not depending on each other are done at the
+ * same time. Steps that change files then each get a copy of the run's checkout, and
+ * their work is merged back in order; two that clash are redone one after the other.
+ */
 async function doSteps(run: RunState, st: Station, deps: EngineDeps, ctx: RouteContext, fallback: Target[], steps: Step[]): Promise<void> {
   const ss = stateOf(run, st);
   const dir = stepsDir(run, st);
-  let done = Math.min(ss.stepsDone ?? 0, steps.length);
-  if (done === 0) fs.rmSync(dir, { recursive: true, force: true });
-  else deps.say?.(`    picking up at step ${done + 1} of ${steps.length}`);
+  const finished = new Set<number>(ss.stepsFinished ?? Array.from({ length: Math.min(ss.stepsDone ?? 0, steps.length) }, (_, i) => i));
+  for (const i of finished) if (i >= steps.length) finished.delete(i);
+  if (finished.size === 0) fs.rmSync(dir, { recursive: true, force: true });
+  else deps.say?.(`    ${finished.size} of ${steps.length} steps are already done; picking up from there`);
+  let atOnce = Math.max(1, st.at_once ?? 1);
+  const c = run.checkout;
+  const writes = st.workspace === 'write';
+  if (atOnce > 1 && writes && !(c && !c.closed && exists(c.root))) {
+    atOnce = 1;
+    logEvent(run, { type: 'steps.in-sequence', station: st.id, data: { reason: 'the run has no checkout of its own' } });
+    deps.say?.('    note: steps that change files are done at the same time only when the run has its own checkout; doing them one after the other');
+  }
+  const needs = (i: number): number[] => (atOnce > 1 && steps[i]!.after ? steps[i]!.after! : i > 0 ? [i - 1] : []);
   const used: Target[] = [];
-  for (let i = done; i < steps.length; i++) {
+  const one = (i: number, extra: { place?: PacketExtras['place']; note?: string } = {}): Promise<DispatchResult> => {
     const step = steps[i]!;
     const role = step.role ?? st.role ?? 'implementer';
     let candidates: Target[];
@@ -524,22 +592,104 @@ async function doSteps(run: RunState, st: Station, deps: EngineDeps, ctx: RouteC
     }
     if (candidates.length === 0) candidates = fallback;
     deps.say?.(`    step ${i + 1}/${steps.length} [${role}] ${step.title} -> ${label(candidates[0]!)}`);
-    const res = await dispatch(run, st, deps, candidates, {
-      tag: `step-${i + 1}`, role, extras: { step: { index: i + 1, total: steps.length, step } },
+    return dispatch(run, st, deps, candidates, {
+      tag: `step-${i + 1}`, role, extras: { step: { index: i + 1, total: steps.length, step, note: extra.note }, place: extra.place },
     });
-    if (!res.ok) {
-      failRun(run, deps, `${res.detail} (step ${i + 1} of ${steps.length}: ${step.title})`, st);
-      return;
-    }
+  };
+  const record = (i: number, res: Extract<DispatchResult, { ok: true }>): void => {
+    const step = steps[i]!;
     writeFile(path.join(dir, `${String(i + 1).padStart(2, '0')}.md`), res.reply.trim() + '\n');
     if (!used.some((t) => t.harness === res.target.harness && t.model === res.target.model)) used.push(res.target);
-    ss.stepsDone = done = i + 1;
+    finished.add(i);
+    ss.stepsFinished = [...finished].sort((x, y) => x - y);
+    ss.stepsDone = finished.size;
     ss.target = res.target;
     logEvent(run, {
       type: 'step.done', station: st.id,
-      data: { step: i + 1, of: steps.length, title: step.title, role, harness: res.target.harness, model: res.target.model },
+      data: { step: i + 1, of: steps.length, title: step.title, role: step.role ?? st.role ?? 'implementer', harness: res.target.harness, model: res.target.model },
     });
-    saveRun(run);
+    persist(run);
+  };
+  const fail = (i: number, res: Extract<DispatchResult, { ok: false }>): void =>
+    failRun(run, deps, `${res.detail} (step ${i + 1} of ${steps.length}: ${steps[i]!.title})`, st);
+
+  while (finished.size < steps.length) {
+    const wave = steps.map((_, i) => i).filter((i) => !finished.has(i) && needs(i).every((n) => finished.has(n))).slice(0, atOnce);
+    if (wave.length === 0) return failRun(run, deps, `the steps in "${st.each}" wait on each other, so none can start`, st);
+    if (wave.length > 1) {
+      logEvent(run, { type: 'steps.at-once', station: st.id, data: { steps: wave.map((i) => i + 1) } });
+      deps.say?.(`    steps ${wave.map((i) => i + 1).join(', ')} at the same time`);
+    }
+    if (wave.length === 1 || !writes) {
+      const results = await settleAll(wave.map((i) => one(i)));
+      let bad: number | undefined;
+      results.forEach((res, k) => {
+        if (res.ok) record(wave[k]!, res);
+        else bad ??= k;
+      });
+      if (bad !== undefined) return fail(wave[bad]!, results[bad] as Extract<DispatchResult, { ok: false }>);
+      continue;
+    }
+
+    // Several steps that change files: each in its own copy of the run's checkout.
+    commitAll(c!.root, `${run.line.name}: work before steps ${wave.map((i) => i + 1).join(', ')}\n\nCommitted by assembly-line run ${run.id}.`);
+    const trees: (StepTree | undefined)[] = [];
+    const redo: { i: number; note: string }[] = [];
+    let failure: { i: number; res: Extract<DispatchResult, { ok: false }> } | undefined;
+    try {
+      for (const i of wave) {
+        try {
+          trees.push(addStepTree(real(run), i + 1));
+        } catch (e) {
+          if (!(e instanceof UserError)) throw e;
+          trees.push(undefined);
+          deps.say?.(`    note: step ${i + 1} gets no copy of its own (${e.message}); it is done after the others`);
+        }
+      }
+      const results = await settleAll(
+        wave.map(async (i, k) => {
+          const tree = trees[k];
+          if (!tree) return undefined;
+          if (c!.setup) {
+            const timeoutMs = deps.cfg.limits.station_timeout_minutes * 60000;
+            const { code } = await (deps.shell ?? defaultShell)(c!.setup, { cwd: tree.dir, env: { ...shellEnv(run, st), ASM_WORKDIR: tree.dir }, timeoutMs, signal: deps.signal });
+            stopIfCancelled(deps);
+            if (code !== 0) {
+              deps.say?.(`    note: the setup command failed in the copy for step ${i + 1}; it is done after the others`);
+              return undefined;
+            }
+          }
+          return one(i, { place: { cwd: tree.dir, root: tree.root } });
+        }),
+      );
+      for (let k = 0; k < wave.length; k++) {
+        const i = wave[k]!;
+        const res = results[k];
+        const tree = trees[k];
+        if (!res || !tree) redo.push({ i, note: '' });
+        else if (!res.ok) failure ??= { i, res };
+        else {
+          const landed = landStep(real(run), tree, `Step ${i + 1}: ${steps[i]!.title}`);
+          if (landed.ok) record(i, res);
+          else {
+            logEvent(run, { type: 'step.clashed', station: st.id, data: { step: i + 1, files: landed.files } });
+            deps.say?.(`    step ${i + 1} changed the same places as another step (${landed.files.join(', ')}); doing it again on top of the others`);
+            redo.push({
+              i,
+              note: `Another step, done at the same time as this one, changed some of the same files: ${landed.files.join(', ')}. That step's work is already in the project. Read those files as they are now and do this step on top of them.`,
+            });
+          }
+        }
+      }
+    } finally {
+      for (const tree of trees) if (tree) dropStepTree(real(run), tree);
+    }
+    if (failure) return fail(failure.i, failure.res);
+    for (const r of redo) {
+      const res = await one(r.i, r.note ? { note: r.note } : {});
+      if (!res.ok) return fail(r.i, res);
+      record(r.i, res);
+    }
   }
   ss.targets = used;
   const out = st.outputs?.[0];
@@ -656,7 +806,7 @@ async function doAgentStation(run: RunState, st: Station, deps: EngineDeps): Pro
     if (reviewers > 1) deps.say?.(`    note: the line asks for ${reviewers} reviewers; the session driving the run does one review`);
     return waitForHost(first);
   }
-  saveRun(run);
+  persist(run);
   const workers = candidates.filter((t) => t.harness !== 'host');
 
   if (reviewers > 1) {
@@ -674,7 +824,7 @@ async function doAgentStation(run: RunState, st: Station, deps: EngineDeps): Pro
     logEvent(run, { type: 'steps.missing', station: st.id, data: { artifact: st.each } });
     deps.say?.(`    note: no step list found in ${st.each}; doing the station in one go`);
   }
-  ss.stepsDone = undefined;
+  clearSteps(ss);
 
   const res = await dispatch(run, st, deps, candidates, { role: st.role ?? 'implementer', feedback });
   if (!res.ok) {
@@ -719,7 +869,7 @@ async function doShellStation(run: RunState, st: Station, deps: EngineDeps): Pro
   ss.target = undefined;
   logEvent(run, { type: 'station.started', station: st.id, data: { attempt: ss.attempts, command: st.run } });
   deps.say?.(`  ${st.id}: $ ${st.run}`);
-  saveRun(run);
+  persist(run);
   const timeoutMs = (st.timeout_minutes ?? deps.cfg.limits.station_timeout_minutes) * 60000;
   const { code, output } = await (deps.shell ?? defaultShell)(st.run!, { cwd: cwdOf(run), env: shellEnv(run, st), timeoutMs, signal: deps.signal });
   writeFile(artifactPath(run, shellLogName(st)), output);
@@ -761,7 +911,29 @@ function allowList(allow: Station['allow']): string[] {
   return list.map((s) => s.trim()).filter(Boolean);
 }
 
-/** Start a new run on the line a route names, and leave it to be worked on. */
+/** A run another request can be added to: one that is still being worked on or waiting for someone. */
+function openRunFor(run: RunState, deps: EngineDeps, wanted: string): RunState | string {
+  const find = deps.findRun ?? ((id: string) => {
+    const ids = listRunIds(run.projectDir);
+    const hit = ids.includes(id) ? id : ids.filter((x) => x.startsWith(id)).length === 1 ? ids.find((x) => x.startsWith(id)) : undefined;
+    return hit ? loadRun(run.projectDir, hit) : undefined;
+  });
+  let other = find(wanted);
+  if (!other) return `There is no run "${wanted}". Use the id of a run from the list of open runs, exactly as listed, or start a new run.`;
+  // A run that only sorted a request points on to the run that does the work.
+  for (let hops = 0; other.status === 'done' && other.children?.length === 1 && hops < 5; hops++) {
+    const child = find(other.children[0]!.run);
+    if (!child) break;
+    other = child;
+  }
+  if (other.id === run.id) return 'A request cannot be the same as its own run. Name the earlier run, or start a new one.';
+  if (other.status === 'done' || other.status === 'failed' || other.status === 'cancelled') {
+    return `Run ${other.id} has already ${other.status === 'done' ? 'finished' : other.status === 'failed' ? 'failed' : 'been cancelled'}, so it cannot take this request. Start a new run for it.`;
+  }
+  return other;
+}
+
+/** Start a run on each line a route names, or attach the request to the open run that already covers it. */
 async function doHandoffStation(run: RunState, st: Station, deps: EngineDeps): Promise<void> {
   const ss = stateOf(run, st);
   ss.attempts += 1;
@@ -771,30 +943,188 @@ async function doHandoffStation(run: RunState, st: Station, deps: EngineDeps): P
   const back = (text: string) => sendBack(run, st, deps, text, st.on_fail?.goto, st.id);
   const file = artifactPath(run, st.route!);
   if (!exists(file)) return back(`"${st.route}" was not produced, so there is no route to follow.`);
-  const route = parseRoute(st.route!, fs.readFileSync(file, 'utf8'));
-  if (typeof route === 'string') return back(route);
-  if (route.line === run.line.name || route.line === run.line.ref) {
-    return back(`The route sends the request to "${route.line}", the line it is already on. Choose the line that will do the work.`);
+  const plan = parseRoute(st.route!, fs.readFileSync(file, 'utf8'));
+  if (typeof plan === 'string') return back(plan);
+
+  if (plan.duplicateOf) {
+    const other = openRunFor(run, deps, plan.duplicateOf);
+    if (typeof other === 'string') return back(other);
+    run.duplicateOf = { run: other.id, line: other.line.name };
+    ss.note = `already covered by run ${other.id} on ${other.line.name}`;
+    logEvent(run, { type: 'run.duplicate', station: st.id, data: { of: other.id, line: other.line.ref } });
+    // Recorded on the other run too, so whoever asked again hears how it ends.
+    logEvent(other, { type: 'run.also-requested', actor: run.createdBy, data: { by: run.createdBy, request: run.request, from: run.id, ...(run.ticket ? { ticket: `${run.ticket.kind}:${run.ticket.ref}` } : {}) } });
+    deps.say?.(`  ${st.id}: run ${other.id} on ${other.line.name} already covers this request; no new run was started`);
+    return finishWork(run, st, deps);
   }
+
   const allowed = allowList(st.allow);
-  // An allowed name matches with or without its catalog: `bug-fix` allows `starter/bug-fix`.
-  const bare = route.line.replace(/^.*[/:]/, '');
-  if (allowed.length && !allowed.some((g) => globMatch(g, route.line) || globMatch(g, bare))) {
-    return back(`"${route.line}" is not one of the lines this request may be sent to (${allowed.join(', ')}).`);
+  for (const route of plan.routes) {
+    if (route.line === run.line.name || route.line === run.line.ref) {
+      return back(`The route sends the request to "${route.line}", the line it is already on. Choose the line that will do the work.`);
+    }
+    // An allowed name matches with or without its catalog: `bug-fix` allows `starter/bug-fix`.
+    const bare = route.line.replace(/^.*[/:]/, '');
+    if (allowed.length && !allowed.some((g) => globMatch(g, route.line) || globMatch(g, bare))) {
+      return back(`"${route.line}" is not one of the lines this request may be sent to (${allowed.join(', ')}).`);
+    }
   }
   if (!deps.handoff) return failRun(run, deps, `"${st.id}" starts a run on another line, which is not possible from here`, st);
-  let child: RunState;
+  let started: RunState[];
   try {
-    child = await deps.handoff(run, st, route);
+    started = await deps.handoff(real(run), st, plan.routes);
   } catch (e) {
     if (!(e instanceof UserError)) throw e;
-    return back(`A run could not be started on "${route.line}": ${e.message}`);
+    return back(plan.routes.length > 1 ? `The runs could not be started, so none was: ${e.message}` : `A run could not be started on "${plan.routes[0]!.line}": ${e.message}`);
   }
-  (run.children ??= []).push({ run: child.id, line: child.line.name, station: st.id });
-  ss.note = `started run ${child.id} on ${child.line.name}`;
-  logEvent(run, { type: 'run.handoff', station: st.id, data: { to: child.id, line: child.line.ref } });
-  deps.say?.(`  ${st.id}: started run ${child.id} on ${child.line.name}`);
+  for (const child of started) {
+    (real(run).children ??= []).push({ run: child.id, line: child.line.name, station: st.id });
+    logEvent(run, { type: 'run.handoff', station: st.id, data: { to: child.id, line: child.line.ref } });
+  }
+  ss.note = `started ${started.map((child) => `run ${child.id} on ${child.line.name}`).join(', ')}`;
+  deps.say?.(`  ${st.id}: ${ss.note}`);
   await finishWork(run, st, deps);
+}
+
+/** The stations at the run's position that are done at the same time, when there are several. */
+function groupAt(run: RunState): number[] {
+  const st = currentStation(run);
+  // A session that drives the run itself does one station at a time.
+  if (!st?.parallel || run.options.host || run.phase !== 'work') return [];
+  const members: number[] = [];
+  for (let i = run.cursor; i < run.line.stations.length && run.line.stations[i]!.parallel === st.parallel; i++) members.push(i);
+  return members.length > 1 ? members : [];
+}
+
+/** Do a parallel group: every station at once, then one outcome for the run. */
+async function doGroup(run: RunState, members: number[], deps: EngineDeps): Promise<void> {
+  const stations = members.map((i) => run.line.stations[i]!);
+  logEvent(run, { type: 'group.started', data: { group: stations[0]!.parallel, stations: stations.map((s) => s.id) } });
+  deps.say?.(`  at the same time: ${stations.map((s) => s.id).join(', ')}`);
+  const views = members.map((i) => viewOf(run, i));
+  await settleAll(
+    views.map(async (view, k) => {
+      const st = stations[k]!;
+      const blocked = await runHooks(view, deps, 'before_station', st);
+      if (blocked) return failRun(view, deps, blocked, st);
+      if (st.kind === 'shell') await doShellStation(view, st, deps);
+      else if ((await doAgentStation(view, st, deps)) === 'blocked') failRun(view, deps, `"${st.id}" is in a parallel group, and stations of a group cannot be handed to the session driving the run`, st);
+    }),
+  );
+  const failed = views.filter((v) => v.status === 'failed');
+  if (failed.length) {
+    run.status = 'failed';
+    run.failure = failed.map((v) => v.failure).join('; ');
+    return;
+  }
+  const back = Math.min(...views.map((v) => v.cursor));
+  const end = members[members.length - 1]! + 1;
+  if (back < members[0]!) {
+    // One sent the work back: the whole group is done again once the work returns.
+    for (let i = back; i < end; i++) {
+      const s = stateOf(run, run.line.stations[i]!);
+      s.status = 'pending';
+      s.endedAt = undefined;
+      clearSteps(s);
+    }
+    run.cursor = back;
+  } else run.cursor = end;
+  run.phase = 'work';
+}
+
+const MAX_SYNCS = 3;
+
+/** The checks that are run again after other people's work was merged into the run's branch. */
+function rechecks(run: RunState): number[] {
+  const stations = run.line.stations;
+  let builder = -1;
+  stations.forEach((s, i) => {
+    if (s.kind === 'agent' && s.workspace === 'write') builder = i;
+  });
+  return stations.map((_, i) => i).filter((i) => {
+    const s = stations[i]!;
+    return i > builder && s.kind === 'shell' && (s.recheck ?? !!s.on_fail);
+  });
+}
+
+/**
+ * Before a run with its own checkout finishes: merge in what landed on the branch it
+ * started from, run its checks again, and send a clash back to the station that built
+ * the work. Returns true when the run is not finished after all.
+ */
+async function bringUpToDate(run: RunState, deps: EngineDeps): Promise<boolean> {
+  const c = run.checkout;
+  if (!c?.update || c.closed || !exists(c.root)) return false;
+  const stations = run.line.stations;
+  let builder = -1;
+  stations.forEach((s, i) => {
+    if (s.kind === 'agent' && s.workspace === 'write') builder = i;
+  });
+  for (;;) {
+    stopIfCancelled(deps);
+    let res;
+    try {
+      res = syncWithBase(run, { leave: builder >= 0 });
+    } catch (e) {
+      if (!(e instanceof UserError)) throw e;
+      failRun(run, deps, e.message);
+      return true;
+    }
+    if (res.state === 'none') {
+      logEvent(run, { type: 'checkout.not-updated', data: { reason: res.why } });
+      deps.say?.(`  note: the run's branch was not brought up to date: ${res.why}`);
+      return false;
+    }
+    if (res.state === 'current') {
+      if (res.settled) logEvent(run, { type: 'checkout.updated', data: { from: c.baseBranch, settled: true } });
+      return false;
+    }
+    c.syncs = (c.syncs ?? 0) + 1;
+    logEvent(run, { type: 'checkout.updated', data: { ...res, round: c.syncs } });
+    if (c.syncs > MAX_SYNCS) {
+      failRun(run, deps, `${res.from} kept changing: the run was brought up to date ${MAX_SYNCS} times and is behind again. "asm retry ${run.id}" tries once more`);
+      return true;
+    }
+    if (res.state === 'conflict') {
+      const files = res.files.join(', ');
+      if (!res.left) {
+        failRun(run, deps, `its branch and ${res.from} changed the same places (${files}), and the line has no station that changes files to settle it. Merge ${res.from} into ${c.branch} by hand in ${c.dir}, then "asm retry ${run.id}"`);
+        return true;
+      }
+      const st = stations[builder]!;
+      deps.say?.(`  ${res.from} was merged in and clashes with this run's changes in ${files}; sending it back to ${st.id}`);
+      for (let i = builder; i < stations.length; i++) {
+        const s = stateOf(run, stations[i]!);
+        s.status = 'pending';
+        s.endedAt = undefined;
+        clearSteps(s);
+      }
+      (run.feedback[st.id] ??= []).push({
+        from: 'update',
+        text: [
+          `While this run was being worked on, other work landed on \`${res.from}\`. It has been merged into this checkout, and it clashes with this run's changes in: ${files}.`,
+          'Each of those files now holds both versions between conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`). Edit each one so that it keeps what this run was asked to do and what landed on the other branch, and remove every marker.',
+          'Do not run `git merge`, `git commit` or `git checkout`: the merge is finished for you once no markers are left.',
+        ].join('\n\n'),
+      });
+      run.cursor = builder;
+      run.phase = 'work';
+      return true;
+    }
+    deps.say?.(`  merged ${res.commits} new commit(s) from ${res.from}; running the checks again`);
+    for (const i of rechecks(run)) {
+      const st = stations[i]!;
+      run.cursor = i;
+      run.phase = 'work';
+      stateOf(run, st).status = 'pending';
+      await doShellStation(run, st, deps);
+      if (run.status === 'failed' || run.cursor <= i) return true;
+    }
+    run.cursor = stations.length;
+    run.phase = 'work';
+    saveRun(run);
+    // Round again: the branch may have moved while the checks ran.
+  }
 }
 
 /** Run stations until the run finishes, fails, or needs a person or the host session. */
@@ -819,9 +1149,15 @@ export async function advance(run: RunState, deps: EngineDeps): Promise<RunState
       run.checkout.closed = { commits: 0, removed: false, problem: (e as Error).message };
     }
     const c = run.checkout.closed;
+    if (c.branch && !c.problem && run.checkout.whenDone === 'merge') {
+      const landed = landOnBase(run, c.branch);
+      if ('merged' in landed) c.merged = landed.merged;
+      else c.notMerged = landed.notMerged;
+    }
     logEvent(run, { type: 'checkout.closed', data: { ...c } });
     if (c.problem) deps.say?.(`The run's checkout was left at ${run.checkout.root}: ${c.problem}`);
-    else if (c.branch) deps.say?.(`The run's changes are on branch ${c.branch} (${c.commits} commit(s)).`);
+    else if (c.merged) deps.say?.(`The run's changes (${c.commits} commit(s)) are merged into ${c.merged}.`);
+    else if (c.branch) deps.say?.(`The run's changes are on branch ${c.branch} (${c.commits} commit(s)).${c.notMerged ? ` Not merged: ${c.notMerged}.` : ''}`);
   }
   saveRun(run);
   if ((run.status === 'done' || run.status === 'failed') && !run.finishNotified) {
@@ -845,6 +1181,10 @@ async function work(run: RunState, deps: EngineDeps): Promise<void> {
     }
     const st = currentStation(run);
     if (!st) {
+      if (await bringUpToDate(run, deps)) {
+        saveRun(run);
+        continue;
+      }
       run.status = 'done';
       logEvent(run, { type: 'run.done' });
       deps.say?.('Run complete.');
@@ -869,6 +1209,12 @@ async function work(run: RunState, deps: EngineDeps): Promise<void> {
       break;
     }
     run.status = 'running';
+    const group = groupAt(run);
+    if (group.length) {
+      await doGroup(run, group, deps);
+      saveRun(run);
+      continue;
+    }
     const blocked = await runHooks(run, deps, 'before_station', st);
     if (blocked) {
       failRun(run, deps, blocked, st);
@@ -973,7 +1319,9 @@ export async function retry(run: RunState, deps: EngineDeps, opts: RetryOptions 
   if (run.status !== 'failed' && run.status !== 'cancelled' && run.status !== 'running') {
     throw new UserError(`Only a failed or cancelled run can be retried (status: ${run.status}).`);
   }
-  let idx = Math.min(run.cursor, run.line.stations.length - 1);
+  // A run that failed while finishing (bringing its branch up to date) picks up there, not at its last station.
+  const finishing = run.cursor >= run.line.stations.length && !!run.checkout?.update;
+  let idx = finishing ? run.line.stations.length : Math.min(run.cursor, run.line.stations.length - 1);
   if (from) {
     idx = run.line.stations.findIndex((s) => s.id === from);
     if (idx < 0) throw new UserError(`Line "${run.line.name}" has no station "${from}"`);
@@ -984,15 +1332,40 @@ export async function retry(run: RunState, deps: EngineDeps, opts: RetryOptions 
     ss.failures = 0;
     ss.note = undefined;
     // Steps already finished are kept only when carrying on at the station that stopped.
-    if (from || i !== idx) ss.stepsDone = undefined;
+    if (from || i !== idx) clearSteps(ss);
   }
   run.cursor = idx;
   run.phase = 'work';
   run.status = 'running';
   run.failure = undefined;
   run.finishNotified = false;
-  logEvent(run, { type: 'run.retried', actor: deps.actor, data: { from: run.line.stations[idx]!.id, forced: !!force } });
+  logEvent(run, { type: 'run.retried', actor: deps.actor, data: { from: run.line.stations[idx]?.id ?? '(finishing)', forced: !!force } });
+  if (run.checkout) run.checkout.syncs = 0;
   if (run.checkout && reopenCheckout(run)) logEvent(run, { type: 'checkout.reopened', data: { dir: run.checkout.dir } });
+  return advance(run, deps);
+}
+
+/**
+ * Bring a finished run's branch up to date with the branch it started from: merge, run
+ * the checks again, and send a clash back to the builder, as a run does before it finishes.
+ */
+export async function updateRun(run: RunState, deps: EngineDeps, opts: { merge?: boolean } = {}): Promise<RunState> {
+  const c = run.checkout;
+  if (!c) throw new UserError(`Run ${run.id} worked in the project folder itself, so it has no branch to bring up to date.`);
+  if (run.status !== 'done') throw new UserError(`Run ${run.id} has not finished (status: ${run.status}). A run is brought up to date when it finishes; this command is for one that finished earlier.`);
+  if (!c.baseBranch) throw new UserError(`Run ${run.id} started from "${c.baseRef}", which is not a branch, so there is nothing to keep up with.`);
+  if (c.closed?.merged) throw new UserError(`Run ${run.id} is already merged into ${c.closed.merged}.`);
+  if (c.closed && !c.closed.branch && c.closed.removed) throw new UserError(`Run ${run.id} left no changes, so there is nothing to bring up to date.`);
+  c.update = true;
+  if (opts.merge) c.whenDone = 'merge';
+  c.syncs = 0;
+  if (reopenCheckout(run)) logEvent(run, { type: 'checkout.reopened', data: { dir: c.dir } });
+  else c.closed = undefined;
+  run.cursor = run.line.stations.length;
+  run.phase = 'work';
+  run.status = 'running';
+  run.finishNotified = false;
+  logEvent(run, { type: 'run.updating', actor: deps.actor, data: { from: c.baseBranch, merge: !!opts.merge } });
   return advance(run, deps);
 }
 
@@ -1014,7 +1387,10 @@ export function nextStep(run: RunState): string {
       return [
         `Finished. Artifacts are in ${artifactsDir(run)}`,
         run.children?.length ? ` The work carries on in run ${run.children.map((c) => `${c.run} (${c.line})`).join(', ')}.` : '',
-        run.checkout?.closed?.branch ? ` Its changes are on branch ${run.checkout.closed.branch}: review them with "git diff ${run.checkout.base.slice(0, 12)}...${run.checkout.closed.branch}", take them with "git merge ${run.checkout.closed.branch}".` : '',
+        run.duplicateOf ? ` Run ${run.duplicateOf.run} (${run.duplicateOf.line}) already covers this request; follow that one.` : '',
+        run.checkout?.closed?.merged ? ` Its changes are merged into ${run.checkout.closed.merged}.` : '',
+        run.checkout?.closed?.branch && !run.checkout.closed.merged ? ` Its changes are on branch ${run.checkout.closed.branch}: review them with "git diff ${run.checkout.base.slice(0, 12)}...${run.checkout.closed.branch}", take them with "git merge ${run.checkout.closed.branch}".` : '',
+        run.checkout?.closed?.notMerged ? ` They were not merged: ${run.checkout.closed.notMerged}.` : '',
         run.checkout?.closed?.problem ? ` Its checkout was left at ${run.checkout.root}: ${run.checkout.closed.problem}. "asm checkout clean ${run.id}" tries again.` : '',
       ].join('');
     case 'failed':

@@ -1,0 +1,19 @@
+name: a request that is really two pieces of work starts a run for each
+request: The export button downloads an empty file. Also, please add a dark mode to the settings page.
+replies:
+  sort: |
+    Two unrelated pieces of work: a fault in export, and a new feature.
+
+    ```route
+    runs:
+      - line: starter/bug-fix
+        request: The export button on the reports page downloads an empty file.
+        params:
+          repro_command: npm test -- export
+      - line: starter/software-feature
+        request: Add a dark mode to the settings page.
+    ```
+expect:
+  status: done
+  visits: { sort: 1, start: 1 }
+  started: [starter/bug-fix, starter/software-feature]

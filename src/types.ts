@@ -68,6 +68,18 @@ export interface Station {
    * station is dispatched once per step, each routed by the step's own role.
    */
   each?: string;
+  /** With `each`: how many steps may be worked on at the same time, where the plan says they do not depend on each other. Default 1. */
+  at_once?: number;
+  /**
+   * Stations next to each other that carry the same name here are done at the same time.
+   * The run moves on when all of them have passed.
+   */
+  parallel?: string;
+  /**
+   * Shell stations: run this check again after the main branch was merged into the run's
+   * branch. Default: yes for a check that sends work back (`on_fail`), no otherwise.
+   */
+  recheck?: boolean;
   /** Which line definition the station came from (set by the loader). */
   origin?: string;
 }
@@ -83,6 +95,11 @@ export interface Step {
   title: string;
   detail?: string;
   role?: string;
+  /**
+   * The steps (counted from 0) that must be finished before this one. Unset: the step
+   * before it. Steps whose needs are met can be done at the same time.
+   */
+  after?: number[];
 }
 
 export interface ParamDecl {
@@ -107,8 +124,10 @@ export interface LineDoc {
   tags?: string[];
   extends?: string;
   forked_from?: string;
+  /** Where runs of this line stand in a shared server's queue unless told otherwise. */
+  priority?: Priority;
   /** Where runs of this line work, whatever the project's setting: `shared` for a line that changes no files. */
-  checkout?: 'shared' | 'per-run';
+  checkout?: 'shared' | 'per-run' | 'none';
   params?: Record<string, ParamDecl>;
   with?: Record<string, string>;
   stations?: Station[];
@@ -123,7 +142,8 @@ export interface ResolvedLine {
   audience?: string[];
   owner?: string;
   tags?: string[];
-  checkout?: 'shared' | 'per-run';
+  checkout?: 'shared' | 'per-run' | 'none';
+  priority?: Priority;
   /** Where it was loaded from, e.g. `local:my-feature` or `starter/software-feature`. */
   ref: string;
   /** Chain of line refs this one extends, nearest first. */
@@ -257,6 +277,10 @@ export interface Config {
     rate_limit_wait_minutes: number;
     /** On a shared server: how many runs with their own checkout are worked on at once, per project. Default 3. */
     concurrent_runs?: number;
+    /** On a shared server: how many runs of a line are worked on at once, by line name pattern, e.g. `{ bug-fix: 1, "*": 2 }`. */
+    per_line?: Record<string, number>;
+    /** On a shared server: how many runs started by one person are worked on at once. */
+    per_person?: number;
     /** Stop a run once the harnesses report it has cost this much, in US dollars. */
     run_budget_usd?: number;
     /** Stop starting agent work in this project once today's runs have cost this much. */
@@ -327,6 +351,8 @@ export interface StationState {
   targets?: Target[];
   /** Steps finished in the current attempt of an `each` station. */
   stepsDone?: number;
+  /** Which steps those are (counted from 0), when they were not done in order. */
+  stepsFinished?: number[];
   startedAt?: string;
   endedAt?: string;
   note?: string;
@@ -373,6 +399,12 @@ export interface RunState {
   parent?: { run: string; station: string };
   /** Runs this one started through a handoff station. */
   children?: { run: string; line: string; station: string }[];
+  /** The run that already covers this request, when a handoff station found one instead of starting another. */
+  duplicateOf?: { run: string; line: string };
+  /** Where it stands in a shared server's queue. Default `normal`. */
+  priority?: Priority;
+  /** Set by a shared server for a request that came in through its inbox. */
+  origin?: 'inbox';
   /** The skills its stations use, as they were when the run started. Keyed by the name the line uses. */
   skills?: Record<string, RunSkill>;
   /** Set once the on_finish hooks have run for the current outcome. */
@@ -391,6 +423,13 @@ export interface CheckoutSettings {
   setup?: string;
   /** Leave the checkout on disk when the run finishes. */
   keep?: boolean;
+  /**
+   * Before a run finishes, merge what has landed on the branch it started from into its
+   * own branch and run its checks again. Clashes go back to the station that built the work.
+   */
+  update?: boolean;
+  /** `branch` (default): the run ends with its work on its own branch. `merge`: also bring the branch it started from up to it. */
+  when_done?: 'branch' | 'merge';
   /** Folder the checkouts are made in. Default: under the asm home folder, outside the project. */
   root?: string;
 }
@@ -404,13 +443,23 @@ export interface RunCheckout {
   /** The commit it started from. */
   base: string;
   baseRef: string;
+  /** The branch the run started from, when it started from one. Updating and merging follow it. */
+  baseBranch?: string;
+  /** How many times that branch was merged into the run's branch. */
+  syncs?: number;
+  /** Bring the run's branch up to date with the branch it started from before the run finishes. */
+  update?: boolean;
+  /** `merge`: when the run finishes, the branch it started from is moved up to the run's work. */
+  whenDone?: 'branch' | 'merge';
+  /** Files where the last update clashed with the run's own changes; the merge waits for them to be settled. */
+  conflicts?: string[];
   setup?: string;
   /** False until the setup command has run. */
   ready?: boolean;
   /** The project had uncommitted changes when the run started; they are not in the checkout. */
   uncommitted?: boolean;
   /** Set when the run finished and its checkout was dealt with. */
-  closed?: { branch?: string; commits: number; saved?: boolean; removed: boolean; problem?: string };
+  closed?: { branch?: string; commits: number; saved?: boolean; removed: boolean; problem?: string; merged?: string; notMerged?: string };
 }
 
 /** What a handoff station reads: where a request goes next. */
@@ -419,6 +468,14 @@ export interface HandoffRoute {
   request?: string;
   params?: Record<string, string>;
 }
+
+/** Everything a route file can say: start one or more runs, or point at a run that already covers the request. */
+export interface HandoffPlan {
+  routes: HandoffRoute[];
+  duplicateOf?: string;
+}
+
+export type Priority = 'high' | 'normal' | 'low';
 
 /** One skill as a run was given it. */
 export interface RunSkill {

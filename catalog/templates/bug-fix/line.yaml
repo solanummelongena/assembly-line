@@ -1,5 +1,5 @@
 name: bug-fix
-version: "1.0.0"
+version: "1.0.1"
 description: Fix a bug with proof. The failing command is run before the fix and again after, and both outputs go to the reviewer and to whoever signs off.
 audience: [engineering]
 params:
@@ -65,7 +65,7 @@ stations:
     with:
       criteria: diagnosis.md
       work: fix.md
-      subject: the fix in the working tree (see `git diff`), with `reproduce.log` (the command failing before) and `verify.log` (the same command passing after) in the artifacts folder as evidence
+      subject: the fix this run made to the project (`git status` and `git diff` show it; when the run has its own branch, the rules below say which commit to compare with), with `reproduce.log` (the command failing before the fix) and `verify.log` (the same command passing after it) as evidence
     on_fail: { goto: fix, max_attempts: 3 }
   - id: sign-off
     name: Sign off on the evidence

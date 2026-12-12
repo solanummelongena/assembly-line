@@ -40,7 +40,9 @@ export function artifactPath(run: RunState, name: string): string {
  * write the copy, and what they wrote is copied back when they finish. The project's
  * `.assembly-line/runs/<id>/artifacts` stays the place everything else reads.
  */
-export function stagedArtifactsDir(run: RunState): string | undefined {
+export function stagedArtifactsDir(run: RunState, root?: string): string | undefined {
+  // `root`: a working copy of the run's checkout that one step is done in.
+  if (root) return path.join(root, STAGE, 'artifacts');
   const c = run.checkout;
   return c && !c.closed?.removed && fs.existsSync(c.root) ? path.join(c.root, STAGE, 'artifacts') : undefined;
 }
@@ -49,8 +51,8 @@ export function stagedArtifactsDir(run: RunState): string | undefined {
 export const STAGE = '.asm-run';
 
 /** The path an agent station is given for an artifact. */
-export function agentPath(run: RunState, file: string): string {
-  const staged = stagedArtifactsDir(run);
+export function agentPath(run: RunState, file: string, root?: string): string {
+  const staged = stagedArtifactsDir(run, root);
   const home = artifactsDir(run);
   return staged && (file === home || file.startsWith(home + path.sep)) ? path.join(staged, path.relative(home, file)) : file;
 }
@@ -75,8 +77,8 @@ function copyNewer(from: string, to: string): void {
 }
 
 /** Before an agent works: bring the checkout's copy up to date. `fresh` names outputs that must not linger from an earlier attempt. */
-export function stageArtifacts(run: RunState, fresh: string[] = []): void {
-  const staged = stagedArtifactsDir(run);
+export function stageArtifacts(run: RunState, fresh: string[] = [], root?: string): void {
+  const staged = stagedArtifactsDir(run, root);
   if (!staged) return;
   for (const name of fresh) if (!fs.existsSync(artifactPath(run, name))) fs.rmSync(path.join(staged, name), { force: true });
   fs.mkdirSync(staged, { recursive: true });
@@ -84,8 +86,8 @@ export function stageArtifacts(run: RunState, fresh: string[] = []): void {
 }
 
 /** After an agent worked: take what it wrote in the checkout's copy. */
-export function collectArtifacts(run: RunState): void {
-  const staged = stagedArtifactsDir(run);
+export function collectArtifacts(run: RunState, root?: string): void {
+  const staged = stagedArtifactsDir(run, root);
   if (staged) copyNewer(staged, artifactsDir(run));
 }
 

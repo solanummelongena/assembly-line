@@ -271,11 +271,11 @@ test('intake: lines that hand on to each other stop after five hops instead of g
 
 test('intake: a route is read from the last block that holds one, whatever else the reply quotes', () => {
   const wrapped = '```route\nWhy: it is a bug.\n\n```route\nline: fix\nparams:\n  repro: npm test\n```\n';
-  assert.deepEqual(parseRoute('route.md', wrapped), { line: 'fix', request: undefined, params: { repro: 'npm test' } });
-  assert.deepEqual(parseRoute('route.md', 'x\n```route\nline: a\n```\nOn reflection:\n```route\nline: b\n```'), { line: 'b', request: undefined, params: {} });
+  assert.deepEqual(parseRoute('route.md', wrapped), { routes: [{ line: 'fix', request: undefined, params: { repro: 'npm test' } }] });
+  assert.deepEqual(parseRoute('route.md', 'x\n```route\nline: a\n```\nOn reflection:\n```route\nline: b\n```'), { routes: [{ line: 'b', request: undefined, params: {} }] });
   assert.match(parseRoute('route.md', 'No idea.') as string, /has no route block/);
   assert.match(parseRoute('route.md', '```route\nrequest: x\n```') as string, /names no line/);
-  assert.deepEqual(parseRoute('route.yaml', 'line: a\nrequest: Do it\n'), { line: 'a', request: 'Do it', params: {} });
+  assert.deepEqual(parseRoute('route.yaml', 'line: a\nrequest: Do it\n'), { routes: [{ line: 'a', request: 'Do it', params: {} }] });
   assert.deepEqual(parseAsks('Hmm.\nASK: Which one?\n- **ASK:** And when?\nnot an ASK: no'), ['Which one?', 'And when?']);
 });
 
@@ -291,11 +291,11 @@ test('intake: handoff and when-asked are checked when a line is loaded, and the 
   };
   assert.match(errors('name: bad\nstations:\n  - id: go\n    kind: handoff\n    route: route.md\n'), /no earlier station produces it/);
   assert.match(errors('name: bad\nstations:\n  - id: a\n    run: "true"\n    gate: when-asked\n'), /when-asked/);
-  assert.match(errors('name: bad\ncheckout: nowhere\nstations:\n  - id: a\n    run: "true"\n'), /"shared" or "per-run"/);
+  assert.match(errors('name: bad\ncheckout: nowhere\nstations:\n  - id: a\n    run: "true"\n'), /"shared", "per-run" or "none"/);
   fs.rmSync(path.join(sb.project, '.assembly-line', 'lines', 'bad.yaml'));
 
   const results = await testLines(open(sb), ['starter/intake']);
-  assert.equal(results.length, 4);
+  assert.equal(results.length, 8);
   assert.deepEqual(results.filter((r) => !r.ok), []);
 });
 

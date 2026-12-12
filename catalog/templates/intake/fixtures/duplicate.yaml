@@ -1,0 +1,16 @@
+name: a request an unfinished run already covers is attached to that run, and no new run starts
+request: Export gives me an empty file again
+open_runs:
+  20260101-101500-export-downloads-empty-ab12: bug-fix
+replies:
+  sort: |
+    Run 20260101-101500-export-downloads-empty-ab12 is already fixing the empty export file.
+
+    ```route
+    same_as: 20260101-101500-export-downloads-empty-ab12
+    ```
+expect:
+  status: done
+  visits: { sort: 1, start: 1 }
+  started: []
+  same_as: 20260101-101500-export-downloads-empty-ab12

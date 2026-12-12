@@ -8,10 +8,13 @@ import { UserError, exists, globMatch, homeDir, isObject, readYaml, writeYaml } 
 // header set by the company's single sign-on proxy. What an identity may do is decided
 // here, on the server, so it cannot be changed from someone's own machine.
 
-export type Role = 'viewer' | 'runner' | 'approver' | 'admin';
-export type Action = 'view' | 'run' | 'approve' | 'admin';
-const RANK: Record<Role, number> = { viewer: 0, runner: 1, approver: 2, admin: 3 };
-const NEEDS: Record<Action, Role> = { view: 'viewer', run: 'runner', approve: 'approver', admin: 'admin' };
+// viewer: look. requester: also send requests to the shared inbox and answer questions about
+// their own. runner: also start runs on a line of their choice. approver: also sign off.
+export type Role = 'viewer' | 'requester' | 'runner' | 'approver' | 'admin';
+export type Action = 'view' | 'request' | 'run' | 'approve' | 'admin';
+const RANK: Record<Role, number> = { viewer: 0, requester: 1, runner: 2, approver: 3, admin: 4 };
+const NEEDS: Record<Action, Role> = { view: 'viewer', request: 'requester', run: 'runner', approve: 'approver', admin: 'admin' };
+export const ROLES = Object.keys(RANK) as Role[];
 
 export interface Rule {
   /** Pattern for a line's name or reference, e.g. `payments/*`. */
@@ -46,8 +49,24 @@ export interface ServerConfig {
    * is called at POST /trigger/<name> with its own secret (named by environment variable).
    */
   triggers?: { name: string; project: string; line: string; secret_env: string; request?: string; params?: Record<string, string> }[];
-  /** Approvals from Slack: the app's signing secret (by environment variable) and who each Slack user is here. */
-  slack?: { signing_secret_env: string; users: Record<string, string> };
+  /**
+   * Approvals and requests from Slack: the app's signing secret (by environment variable)
+   * and who each Slack user is here. `requests_from: anyone` lets people of the workspace
+   * who are not listed send requests too, as requesters.
+   */
+  slack?: { signing_secret_env: string; users: Record<string, string>; requests_from?: 'linked' | 'anyone' };
+  /**
+   * The shared inbox: where a request goes when whoever sent it did not pick a line.
+   * `line` sorts it (default `starter/intake`), `params` are that line's settings, and
+   * `project` is used when the sender cannot say which project (Slack, with several projects).
+   */
+  inbox?: { line?: string; params?: Record<string, string>; project?: string; off?: boolean };
+  /**
+   * New GitHub issues become requests in the inbox. The webhook's secret is named by
+   * environment variable. With `label`, only issues that carry that label. `repos` says
+   * which project a repository's issues go to, when there are several projects.
+   */
+  github?: { webhook_secret_env: string; label?: string; project?: string; repos?: Record<string, string> };
 }
 
 export interface Identity {
@@ -88,9 +107,14 @@ export function loadServerConfig(file = serverConfigFile()): ServerConfig {
     if (!exists(p.dir)) throw new UserError(`${file}: project "${p.name}" points at ${p.dir}, which does not exist`);
   }
   for (const [user, u] of Object.entries(cfg.users ?? {})) {
-    if (u?.role && !(u.role in RANK)) throw new UserError(`${file}: user ${user} has unknown role "${u.role}" (viewer, runner, approver or admin)`);
+    if (u?.role && !(u.role in RANK)) throw new UserError(`${file}: user ${user} has unknown role "${u.role}" (${ROLES.join(', ')})`);
   }
-  if (cfg.default_role !== 'none' && !(cfg.default_role in RANK)) throw new UserError(`${file}: default_role must be viewer, runner, approver, admin or none`);
+  if (cfg.default_role !== 'none' && !(cfg.default_role in RANK)) throw new UserError(`${file}: default_role must be one of ${ROLES.join(', ')}, or none`);
+  for (const [what, name] of [['inbox.project', cfg.inbox?.project], ['github.project', cfg.github?.project], ...Object.entries(cfg.github?.repos ?? {}).map(([repo, p]) => [`github.repos.${repo}`, p])] as [string, string | undefined][]) {
+    if (name && !cfg.projects.some((p) => p.name === name)) throw new UserError(`${file}: ${what} names project "${name}", which is not listed under projects`);
+  }
+  if (cfg.github && !cfg.github.webhook_secret_env) throw new UserError(`${file}: github needs webhook_secret_env, the name of the environment variable that holds the webhook's secret`);
+  if (cfg.slack?.requests_from && !['linked', 'anyone'].includes(cfg.slack.requests_from)) throw new UserError(`${file}: slack.requests_from is "linked" or "anyone"`);
   for (const t of cfg.triggers ?? []) {
     if (!isObject(t) || !t.name || !t.line || !t.secret_env) throw new UserError(`${file}: each trigger needs a name, a project, a line and a secret_env`);
     if (!cfg.projects.some((p) => p.name === t.project)) throw new UserError(`${file}: trigger "${t.name}" names project "${t.project}", which is not listed under projects`);
@@ -109,7 +133,7 @@ const sha = (text: string) => crypto.createHash('sha256').update(text).digest('h
 
 /** Create an API token for a person. Only its hash is stored; the token itself is shown once. */
 export function addToken(cfg: ServerConfig, user: string, name: string, role?: Role): string {
-  if (role && !(role in RANK)) throw new UserError(`Unknown role "${role}". Use viewer, runner, approver or admin.`);
+  if (role && !(role in RANK)) throw new UserError(`Unknown role "${role}". Use one of: ${ROLES.join(', ')}.`);
   if (cfg.tokens.some((t) => t.name === name && t.user === user)) throw new UserError(`${user} already has a token named "${name}". Pick another name, or remove it first.`);
   const token = `asm_${crypto.randomBytes(24).toString('base64url')}`;
   cfg.tokens.push({ name, user, sha256: sha(token) });
@@ -176,9 +200,11 @@ export function denied(cfg: ServerConfig, who: Identity, action: Action, line?: 
 
 /** Why this person may not decide the gate a run is waiting at, or nothing when they may. */
 export function deniedDecision(cfg: ServerConfig, who: Identity, run: RunState): string | undefined {
+  const st = run.line.stations[run.cursor];
+  // A question about a request is for whoever sent the request.
+  if (st?.gate === 'when-asked' && run.createdBy === who.user && RANK[who.role] >= RANK.requester) return undefined;
   const no = denied(cfg, who, 'approve', run.line);
   if (no) return no;
-  const st = run.line.stations[run.cursor];
   const required = st?.gate === 'required-approval';
   if (cfg.separate_approver && required && run.createdBy === who.user) {
     return `${who.user} started this run, and a required sign-off must come from someone else`;

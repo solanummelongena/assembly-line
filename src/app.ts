@@ -43,7 +43,7 @@ const MAX_HANDOFFS = 5;
  */
 export function runSetup(project: Project, line: ResolvedLine, mode?: string): Pick<StartOptions, 'line' | 'projectDir' | 'skills' | 'checkout'> {
   const want = mode ?? line.checkout ?? project.loaded.config.checkout?.mode ?? 'shared';
-  if (want !== 'shared' && want !== 'per-run') throw new UserError(`The checkout mode is "shared" or "per-run", not "${want}"`);
+  if (want !== 'shared' && want !== 'per-run' && want !== 'none') throw new UserError(`The checkout mode is "shared" or "per-run", not "${want}"`);
   return {
     line,
     projectDir: project.dir,
@@ -68,28 +68,36 @@ export function depsFor(project: Project, run: RunState | undefined, say?: (m: s
     actor: extra.actor ?? whoami(project.dir),
     say,
     notify: makeNotifier(cfg, extra.connect),
-    handoff: (parent, st, route) => {
-      const line = resolveLine(route.line, project.ctx);
-      const no = extra.mayStart?.(line, parent);
-      if (no) throw new UserError(`Not allowed: ${no}`);
+    handoff: (parent, st, routes) => {
       // Lines that hand on to each other must not go round for ever.
       let hops = 1;
       for (let up = parent.parent; up && hops <= MAX_HANDOFFS; hops++) up = loadRun(project.dir, up.run).parent;
       if (hops > MAX_HANDOFFS) throw new UserError(`this request has already been handed from line to line ${MAX_HANDOFFS} times`);
-      const child = startRun({
-        ...runSetup(project, line),
-        request: route.request?.trim() || parent.request,
-        params: route.params ?? {},
-        host: parent.options.host,
-        hostHarness: parent.options.hostHarness,
-        auto: parent.options.auto,
-        harness: parent.options.harness,
-        actor: parent.createdBy,
-        ticket: parent.ticket,
-        parent: { run: parent.id, station: st.id },
+      // Every route is checked before any run starts, so a request is never half handed on.
+      const lines = routes.map((route) => {
+        const line = resolveLine(route.line, project.ctx);
+        const no = extra.mayStart?.(line, parent);
+        if (no) throw new UserError(`Not allowed: ${no}`);
+        instantiate(line, route.params ?? {});
+        return line;
       });
-      extra.onSpawn?.(child);
-      return child;
+      return routes.map((route, i) => {
+        const child = startRun({
+          ...runSetup(project, lines[i]!),
+          request: route.request?.trim() || parent.request,
+          params: route.params ?? {},
+          host: parent.options.host,
+          hostHarness: parent.options.hostHarness,
+          auto: parent.options.auto,
+          harness: parent.options.harness,
+          actor: parent.createdBy,
+          ticket: parent.ticket,
+          parent: { run: parent.id, station: st.id },
+          priority: parent.priority,
+        });
+        extra.onSpawn?.(child);
+        return child;
+      });
     },
   };
 }
@@ -148,7 +156,8 @@ function stationLine(st: Station): string {
     st.workspace === 'write' ? 'writes project' : '',
     st.verdict ? 'verdict' : '',
     (st.reviewers ?? 1) > 1 ? `${st.reviewers} reviewers (${st.pass ?? 'all'} must approve)` : '',
-    st.each ? `one dispatch per step in ${st.each}` : '',
+    st.each ? `one dispatch per step in ${st.each}${(st.at_once ?? 1) > 1 ? `, up to ${st.at_once} at once` : ''}` : '',
+    st.parallel ? `at the same time as the rest of "${st.parallel}"` : '',
     st.variants ? `variants: ${Object.keys(st.variants).join(', ')}` : '',
     st.independent ? 'independent' : '',
     st.gate ? `gate:${st.gate}` : '',
@@ -204,6 +213,11 @@ export function runSummary(run: RunState): Record<string, unknown> {
     checkout: run.checkout ? { dir: run.checkout.dir, branch: run.checkout.closed ? run.checkout.closed.branch : run.checkout.branch, open: !run.checkout.closed?.removed, commits: run.checkout.closed?.commits } : undefined,
     parent: run.parent,
     children: run.children,
+    same_as: run.duplicateOf,
+    priority: run.priority,
+    created_by: run.createdBy,
+    merged_into: run.checkout?.closed?.merged,
+    not_merged: run.checkout?.closed?.notMerged,
     cost_usd: run.cost?.costUsd,
     tokens: run.cost ? { input: run.cost.inputTokens, output: run.cost.outputTokens } : undefined,
     stations: run.line.stations.map((s) => ({
@@ -219,12 +233,30 @@ export function runSummary(run: RunState): Record<string, unknown> {
   };
 }
 
+export interface AlsoRequested {
+  by: string;
+  request: string;
+  /** The run that carried the repeated request. */
+  from: string;
+  ticket?: string;
+}
+
+/** People whose later request turned out to be covered by this run. They hear how it ends. */
+export function alsoRequested(run: RunState): AlsoRequested[] {
+  return readEvents(run.projectDir, run.id)
+    .filter((e) => e.type === 'run.also-requested')
+    .map((e) => e.data as unknown as AlsoRequested);
+}
+
 export function describeRun(run: RunState): string {
   const out: string[] = [];
   out.push(`Run ${run.id}`);
   out.push(`Line: ${run.line.name} (${run.line.ref})   Status: ${run.status}`);
   out.push(`Request: ${run.request.split('\n')[0]}`);
   if (run.parent) out.push(`Started by: run ${run.parent.run} (station ${run.parent.station})`);
+  if (run.priority) out.push(`Priority: ${run.priority}`);
+  const also = alsoRequested(run);
+  if (also.length) out.push(`Also asked for by: ${[...new Set(also.map((a) => a.by))].join(', ')}`);
   if (run.checkout && !run.checkout.closed?.removed) out.push(`Checkout: ${run.checkout.dir}   Branch: ${run.checkout.branch}`);
   out.push('');
   run.line.stations.forEach((st, i) => {

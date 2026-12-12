@@ -27,6 +27,7 @@ const GATES = new Set(['approval', 'required-approval', 'when-asked']);
 const STATION_KEYS = new Set([
   'id', 'name', 'kind', 'role', 'instructions', 'prompt', 'inputs', 'outputs', 'workspace', 'run', 'line', 'with',
   'gate', 'verdict', 'independent', 'on_fail', 'timeout_minutes', 'locked', 'variants', 'reviewers', 'pass', 'each', 'skills', 'route', 'allow',
+  'at_once', 'parallel', 'recheck',
 ]);
 const PASS_RULES = new Set(['all', 'majority', 'any']);
 
@@ -255,6 +256,7 @@ function flatten(stations: Station[], ctx: LineContext, loc: Location, stack: st
     const sub = resolve(st.line, ctx, loc.catalog, stack);
     const values = { ...defaultsOf(sub.params), ...sub.values, ...(st.with ?? {}) };
     const ids = new Set(sub.stations.map((s) => s.id));
+    if (st.parallel !== undefined && sub.stations.length !== 1) fail(loc.ref, `station "${st.id}" is in the parallel group "${st.parallel}", so the line it uses must have exactly one station (${st.line} has ${sub.stations.length})`);
     sub.stations.forEach((child, i) => {
       const c: Station = structuredClone(child);
       c.id = `${st.id}.${child.id}`;
@@ -266,6 +268,7 @@ function flatten(stations: Station[], ctx: LineContext, loc: Location, stack: st
         c.origin = st.origin;
       }
       if (i === sub.stations.length - 1 && st.gate && !c.gate) c.gate = st.gate;
+      if (st.parallel !== undefined) c.parallel = st.parallel;
       out.push(c);
     });
   }
@@ -319,13 +322,16 @@ function resolve(ref: string, ctx: LineContext, near: Catalog | undefined, stack
     owner: doc.owner ?? loc.catalog?.owner ?? base?.owner,
     tags: doc.tags ?? base?.tags,
     checkout: doc.checkout ?? base?.checkout,
+    priority: doc.priority ?? base?.priority,
     ref: loc.ref,
     lineage,
     params,
     values,
     stations,
   };
-  if (line.checkout !== undefined && line.checkout !== 'shared' && line.checkout !== 'per-run') fail(loc.ref, `"checkout" is "shared" or "per-run", not "${String(line.checkout)}"`);
+  if (line.checkout !== undefined && !['shared', 'per-run', 'none'].includes(line.checkout)) fail(loc.ref, `"checkout" is "shared", "per-run" or "none", not "${String(line.checkout)}"`);
+  if (line.checkout === 'none' && line.stations.some((s) => s.kind === 'agent' && s.workspace === 'write')) fail(loc.ref, '"checkout: none" is for a line that changes no project files, and this one has a station with "workspace: write"');
+  if (line.priority !== undefined && !['high', 'normal', 'low'].includes(line.priority)) fail(loc.ref, `"priority" is high, normal or low, not "${String(line.priority)}"`);
   const wanted = splitVersion(ref).version;
   if (wanted && wanted !== line.version) {
     throw new UserError(`"${ref}" asks for version ${wanted}, but ${loc.ref} is at version ${line.version ?? '(none)'}`);
@@ -422,6 +428,30 @@ export function validateStations(stations: Station[]): string[] {
       if (st.kind !== 'agent' || st.verdict) errors.push(`${at}: "each" belongs on an agent station that does work, not one that judges`);
       if ((st.outputs?.length ?? 0) > 1) errors.push(`${at}: a station with "each" can have at most one output`);
       if (typeof st.each !== 'string' || !produced.has(st.each)) errors.push(`${at} takes its steps from "${st.each}", but no earlier station produces it`);
+    }
+    if (st.at_once !== undefined) {
+      if (!Number.isInteger(st.at_once) || st.at_once < 1 || st.at_once > 8) errors.push(`${at}: "at_once" must be a whole number from 1 to 8`);
+      if (st.each === undefined) errors.push(`${at}: "at_once" belongs on a station that takes its steps from a plan ("each")`);
+    }
+    if (st.recheck !== undefined && (typeof st.recheck !== 'boolean' || st.kind !== 'shell')) errors.push(`${at}: "recheck" is true or false, on a shell station`);
+    if (st.parallel !== undefined) {
+      const group = st.parallel;
+      if (typeof group !== 'string' || !group.trim()) errors.push(`${at}: "parallel" names the group of stations done at the same time`);
+      else {
+        const mates = stations.filter((s) => s.parallel === group);
+        const first = stations.indexOf(mates[0]!);
+        if (stations.slice(first, first + mates.length).some((s) => s.parallel !== group)) {
+          if (mates[0] === st) errors.push(`the stations of parallel group "${group}" must be next to each other`);
+        } else {
+          if (st.kind !== 'agent' && st.kind !== 'shell') errors.push(`${at}: only agent and shell stations can be in a parallel group`);
+          if (st.gate !== undefined) errors.push(`${at}: a station in a parallel group cannot have a gate; put the gate on a station after the group`);
+          if (st.each !== undefined) errors.push(`${at}: a station in a parallel group cannot split into steps ("each")`);
+          if (isObject(st.on_fail) && mates.some((s) => s.id === st.on_fail!.goto)) errors.push(`${at}: on_fail must point to a station before parallel group "${group}", not inside it`);
+          const made = new Set(mates.filter((s) => s !== st).flatMap((s) => [...(s.outputs ?? []), ...(s.kind === 'shell' ? [shellLogName(s)] : [])]));
+          for (const name of st.inputs ?? []) if (made.has(name)) errors.push(`${at} reads "${name}", which a station of the same parallel group produces at the same time`);
+          if (mates[0] === st && mates.filter((s) => s.kind === 'agent' && s.workspace === 'write').length > 1) errors.push(`parallel group "${group}" has more than one agent that changes project files; they would overwrite each other`);
+        }
+      }
     }
     if (st.workspace !== undefined && !WORKSPACES.has(st.workspace)) errors.push(`${at}: workspace must be none, read or write`);
     if (st.gate !== undefined && !GATES.has(st.gate)) errors.push(`${at}: gate must be approval, required-approval or when-asked`);

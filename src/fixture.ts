@@ -41,7 +41,11 @@ export interface Fixture {
     steps?: Record<string, number>;
     /** The lines that handoff stations started runs on, in order. */
     started?: string[];
+    /** The open run a handoff station found to cover the request already. */
+    same_as?: string;
   };
+  /** Runs that are open when the fixture starts, for a line that looks for duplicates: id -> line name. */
+  open_runs?: Record<string, string>;
 }
 
 export interface FixtureResult {
@@ -52,8 +56,8 @@ export interface FixtureResult {
   status?: string;
 }
 
-const KEYS = new Set(['name', 'request', 'params', 'replies', 'shell', 'gates', 'auto', 'expect']);
-const EXPECT_KEYS = new Set(['status', 'failure', 'visits', 'order', 'artifacts', 'steps', 'started']);
+const KEYS = new Set(['name', 'request', 'params', 'replies', 'shell', 'gates', 'auto', 'expect', 'open_runs']);
+const EXPECT_KEYS = new Set(['status', 'failure', 'visits', 'order', 'artifacts', 'steps', 'started', 'same_as']);
 
 function pick<T>(seq: Seq<T> | undefined, visit: number): T | undefined {
   if (seq === undefined) return undefined;
@@ -139,10 +143,16 @@ export async function runFixture(project: Project, line: ResolvedLine, file: str
       },
       sleep: async () => {},
       // A handoff starts nothing in a fixture; the line it names must exist, as it must for real.
-      handoff: (_parent, _st, route) => {
-        const to = resolveLine(route.line, project.ctx);
-        instantiate(to, route.params ?? {});
-        return { id: `fixture-${to.name}`, line: to } as RunState;
+      handoff: (_parent, _st, routes) =>
+        routes.map((route, i) => {
+          const to = resolveLine(route.line, project.ctx);
+          instantiate(to, route.params ?? {});
+          return { id: `fixture-${to.name}${routes.length > 1 ? `-${i + 1}` : ''}`, line: to } as RunState;
+        }),
+      findRun: (id) => {
+        const name = fx.open_runs?.[id];
+        // The stand-in lives in the fixture's own folder, so the note left on it goes there too.
+        return name ? ({ id, projectDir: dir, status: 'running', line: { name, ref: name }, createdBy: 'someone' } as RunState) : undefined;
       },
     };
 
@@ -189,6 +199,9 @@ function compare(run: RunState, fx: Fixture, problems: string[]): void {
   if (expect.started) {
     const got = events.filter((e) => e.type === 'run.handoff').map((e) => String(e.data?.line));
     if (got.join(' ') !== expect.started.join(' ')) problems.push(`runs were started on ${got.join(', ') || '(nothing)'}, expected ${expect.started.join(', ') || '(nothing)'}`);
+  }
+  if (expect.same_as !== undefined && run.duplicateOf?.run !== expect.same_as) {
+    problems.push(`the request was ${run.duplicateOf ? `attached to run ${run.duplicateOf.run}` : 'not attached to an open run'}, expected ${expect.same_as}`);
   }
   for (const [id, want] of Object.entries(expect.steps ?? {})) {
     const got = events.filter((e) => e.type === 'step.done' && e.station === id).length;

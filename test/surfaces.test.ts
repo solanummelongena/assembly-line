@@ -127,7 +127,7 @@ test('MCP: a chat app can list lines, run one, do the stations and record a deci
   assert.deepEqual(init.result.capabilities, { tools: {} });
   assert.equal(await handleMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, sb.project), undefined);
   const tools = (await rpc('tools/list')).result.tools as { name: string; inputSchema: { type: string } }[];
-  assert.deepEqual(tools.map((t) => t.name), ['list_lines', 'show_line', 'start_run', 'get_run', 'read_artifact', 'complete_station', 'decide_gate']);
+  assert.deepEqual(tools.map((t) => t.name), ['list_lines', 'show_line', 'start_run', 'send_request', 'get_run', 'read_artifact', 'complete_station', 'decide_gate']);
   assert.ok(tools.every((t) => t.inputSchema.type === 'object'));
   assert.equal((await rpc('nope')).error.code, -32601);
 

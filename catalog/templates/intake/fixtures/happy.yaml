@@ -13,7 +13,7 @@ replies:
     ```
 expect:
   status: done
-  order: [lines, sort, start]
+  order: [lines, open, sort, start]
   visits: { sort: 1 }
-  artifacts: [lines.log, route.md]
+  artifacts: [lines.log, open.log, route.md]
   started: [starter/bug-fix]

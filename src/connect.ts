@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { EngineDeps } from './engine.js';
-import { logEvent } from './store.js';
+import { logEvent, readEvents } from './store.js';
 import type { Config, RunState, Station, Ticket } from './types.js';
 import { UserError, money } from './util.js';
 
@@ -15,6 +15,8 @@ export interface ConnectOptions {
   /** The server's name for this project. When set, chat messages carry Approve and Reject buttons. */
   project?: string;
   env?: NodeJS.ProcessEnv;
+  /** How to address a person in chat so that they are notified (Slack: `<@U123>`), when the server knows. */
+  mention?: (person: string) => string | undefined;
 }
 
 const TIMEOUT_MS = 15_000;
@@ -153,8 +155,21 @@ export async function commentOnTicket(cfg: Config, ticket: Ticket, text: string,
 
 // ---------------------------------------------------------------- chat
 
+function questions(run: RunState, st?: Station): string[] {
+  return (st ? run.stations[st.id]?.asked : undefined) ?? [];
+}
+
+/** People whose later request was attached to this run, with the person who started it first. */
+function askedBy(run: RunState): string[] {
+  const also = readEvents(run.projectDir, run.id).filter((e) => e.type === 'run.also-requested').map((e) => String(e.data?.by ?? ''));
+  return [...new Set([run.createdBy, ...also])].filter(Boolean);
+}
+
 function headline(event: 'gate' | 'finish', run: RunState, st?: Station): string {
+  if (event === 'gate' && questions(run, st).length) return `"${run.line.name}" needs an answer from ${run.createdBy} before it can go on`;
   if (event === 'gate') return `"${run.line.name}" is waiting for ${st?.kind === 'human' ? 'a decision' : 'sign-off'} at "${st?.id}"`;
+  if (run.status === 'done' && run.duplicateOf) return `This request is already being worked on: run ${run.duplicateOf.run} (${run.duplicateOf.line}) covers it`;
+  if (run.status === 'done' && run.children?.length) return `"${run.line.name}" passed this request on to ${run.children.map((c) => `${c.line} (run ${c.run})`).join(' and ')}`;
   if (run.status === 'done') return `"${run.line.name}" finished`;
   if (run.status === 'cancelled') return `"${run.line.name}" was cancelled`;
   return `"${run.line.name}" failed: ${run.failure ?? 'see the run log'}`;
@@ -166,8 +181,12 @@ function details(run: RunState): string {
 
 /** What a gate or finish message says, as plain text. */
 export function messageText(event: 'gate' | 'finish', run: RunState, st: Station | undefined, link?: string): string {
-  const lines = [headline(event, run, st), `Request: ${run.request.split('\n')[0]}`, details(run)];
+  const asked = event === 'gate' ? questions(run, st) : [];
+  const lines = [headline(event, run, st), `Request: ${run.request.split('\n')[0]}`, ...asked.map((q) => `Question: ${q}`), details(run)];
+  if (event === 'finish' && run.status === 'done' && run.checkout?.closed?.merged) lines.push(`Its changes are merged into ${run.checkout.closed.merged}.`);
+  else if (event === 'finish' && run.status === 'done' && run.checkout?.closed?.branch) lines.push(`Its changes are on branch ${run.checkout.closed.branch}.`);
   if (link) lines.push(`Open: ${link}`);
+  else if (asked.length) lines.push(`Answer with: asm reject ${run.id} --feedback "<your answer>"`);
   else if (event === 'gate') lines.push(`Decide with: asm approve ${run.id}   or   asm reject ${run.id} --feedback "..."`);
   return lines.join('\n');
 }
@@ -225,15 +244,31 @@ export function makeNotifier(cfg: Config, opts: ConnectOptions = {}): EngineDeps
     if (c.slack) {
       const s = c.slack;
       const buttons = event === 'gate' && opts.project && s.token_env && s.channel;
-      const blocks: unknown[] = [{ type: 'section', text: { type: 'mrkdwn', text: `*${headline(event, run, st)}*\n>${run.request.split('\n')[0]}\n${details(run)}${link ? `\n<${link}|Open the run>` : ''}` } }];
+      const asked = event === 'gate' ? questions(run, st) : [];
+      // The people who asked hear about a question, and about how it ends.
+      const tell = asked.length || event === 'finish' ? askedBy(run).map((p) => opts.mention?.(p)).filter(Boolean) : [];
+      const body = [
+        `*${headline(event, run, st)}*`,
+        `>${run.request.split('\n')[0]}`,
+        ...asked.map((q) => `• ${q}`),
+        details(run),
+        tell.length ? `For: ${tell.join(' ')}` : '',
+        link ? `<${link}|Open the run>` : '',
+      ].filter(Boolean).join('\n');
+      const blocks: unknown[] = [{ type: 'section', text: { type: 'mrkdwn', text: body } }];
       if (buttons) {
         const value = slackAction(opts.project!, run.id);
         blocks.push({
           type: 'actions',
-          elements: [
-            { type: 'button', style: 'primary', text: { type: 'plain_text', text: 'Approve' }, action_id: 'asm_approve', value },
-            { type: 'button', style: 'danger', text: { type: 'plain_text', text: 'Send back…' }, action_id: 'asm_reject', value },
-          ],
+          elements: asked.length
+            ? [
+                { type: 'button', style: 'primary', text: { type: 'plain_text', text: 'Answer…' }, action_id: 'asm_reject', value },
+                { type: 'button', text: { type: 'plain_text', text: 'Carry on without an answer' }, action_id: 'asm_approve', value },
+              ]
+            : [
+                { type: 'button', style: 'primary', text: { type: 'plain_text', text: 'Approve' }, action_id: 'asm_approve', value },
+                { type: 'button', style: 'danger', text: { type: 'plain_text', text: 'Send back…' }, action_id: 'asm_reject', value },
+              ],
         });
       }
       await attempt('slack', () => slack(cfg, opts, { text, blocks: s.token_env && s.channel ? blocks : undefined }));
@@ -244,6 +279,15 @@ export function makeNotifier(cfg: Config, opts: ConnectOptions = {}): EngineDeps
     if (sent.length) logEvent(run, { type: 'notify.sent', station: st?.id, data: { event, to: sent } });
     if (problems.length) throw new Error(problems.join('; '));
   };
+}
+
+/** Check that a webhook delivery really comes from GitHub: an HMAC of the body with the webhook's secret. */
+export function verifyGithub(secretValue: string, rawBody: string, signature: string | undefined): boolean {
+  if (!signature) return false;
+  const expected = `sha256=${crypto.createHmac('sha256', secretValue).update(rawBody).digest('hex')}`;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(signature);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 /** Check that a request really comes from Slack: an HMAC of the body with the app's signing secret. */

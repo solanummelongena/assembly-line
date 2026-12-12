@@ -86,6 +86,16 @@ h2 { font: 600 12px/1 var(--mono); letter-spacing: .08em; text-transform: upperc
 .pill.wait { background: var(--wait-bg); color: var(--wait); }
 .pill.stop { background: var(--stop-bg); color: var(--stop); }
 .pill.work { background: var(--sunk); color: var(--steel); }
+.at .pill + .pill { margin-left: 6px; }
+
+.panel.ask textarea { margin-top: 4px; min-height: 72px; }
+.panel.ask p { margin: 2px 0 8px; }
+.actions.tight { margin-top: 0; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; background: var(--panel); padding: 7px 12px; }
+.seg button[aria-pressed="true"] { background: var(--sunk); font-weight: 600; }
+label.inline { display: inline-flex; align-items: center; gap: 6px; }
+label.inline select { padding: 2px 6px; width: auto; }
 
 .board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .col { background: var(--sunk); border-radius: 10px; padding: 12px; min-height: 120px; }

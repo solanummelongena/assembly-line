@@ -26,6 +26,8 @@ export interface McpContext {
   canWork?: (deps: EngineDeps) => boolean;
   /** Builds the engine's dependencies. The server supplies its own, with links and the caller's name. */
   deps?: (project: Project, run: RunState | undefined) => EngineDeps;
+  /** Puts a request in the shared inbox, in the caller's name. Only a shared server has one. */
+  request?: (text: string, ticket?: string) => Promise<RunState>;
 }
 
 interface Tool {
@@ -60,7 +62,8 @@ async function go(project: Project, ctx: McpContext, run: RunState, work: (deps:
 
 function open(project: Project, ctx: McpContext, runId?: string): RunState {
   const run = loadRun(project.dir, runId);
-  ctx.guard?.('view', run.line);
+  // People always see what became of their own request.
+  if (!ctx.actor || run.createdBy !== ctx.actor) ctx.guard?.('view', run.line);
   return run;
 }
 
@@ -132,6 +135,40 @@ const TOOLS: Tool[] = [
         params: (a.params as Record<string, string>) ?? {},
         host: !byServer,
         hostHarness: byServer ? undefined : 'mcp',
+        auto: project.loaded.config.autonomy === 'auto',
+        actor: ctx.actor ?? whoami(project.dir),
+      });
+      await go(project, ctx, run, (deps) => advance(run, deps));
+      return stationView(project, ctx, run.id);
+    },
+  },
+  {
+    name: 'send_request',
+    description:
+      'Hand over a feature request, bug report or any other piece of work without choosing a line. It is sorted to the line that should handle it (or split into several runs, or attached to a run that already covers it), and worked on from there. Use this when the user just says what they need.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        request: { type: 'string', description: "What is needed, in the user's words, with every detail they gave." },
+        ticket: { type: 'string', description: 'Optional ticket to take the request from and report back on, e.g. github:owner/repo#12.' },
+      },
+      required: ['request'],
+    },
+    call: async (a, project, ctx) => {
+      if (ctx.request) {
+        const run = await ctx.request(String(a.request ?? ''), str(a.ticket));
+        return `${stationView(project, ctx, run.id)}
+
+The request is being sorted. Call get_run with this run id to see which line took it; the runs it started are listed there.`;
+      }
+      // On one machine there is no shared inbox: the intake line does the same sorting.
+      const line = resolveLine('starter/intake', project.ctx);
+      const run = startRun({
+        ...runSetup(project, line),
+        request: String(a.request ?? ''),
+        params: {},
+        host: true,
+        hostHarness: 'mcp',
         auto: project.loaded.config.autonomy === 'auto',
         actor: ctx.actor ?? whoami(project.dir),
       });

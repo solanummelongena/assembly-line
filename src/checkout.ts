@@ -31,6 +31,19 @@ function tryGit(cwd: string, args: string[]): string | undefined {
   }
 }
 
+/** Git needs a name for the commits it makes; a machine without one configured still gets them made. */
+function ident(dir: string): string[] {
+  return tryGit(dir, ['config', 'user.email']) ? [] : ['-c', 'user.name=assembly-line', '-c', 'user.email=assembly-line@localhost'];
+}
+
+/** Commit everything changed in a folder. False when there was nothing to commit. */
+export function commitAll(dir: string, message: string): boolean {
+  if (!git(dir, ['status', '--porcelain'])) return false;
+  git(dir, ['add', '-A']);
+  git(dir, [...ident(dir), 'commit', '--quiet', '-m', message]);
+  return true;
+}
+
 /** Where a project's run checkouts are kept: outside the project, so its own tools never see them. */
 export function checkoutRoot(projectDir: string, settings: CheckoutSettings = {}): string {
   if (settings.root) return path.resolve(projectDir, settings.root);
@@ -89,6 +102,13 @@ export function createCheckout(from: string, runId: string, settings: CheckoutSe
         : `A run's own checkout starts from "${baseRef}", which this repository does not have.`,
     );
   }
+  // Updating and merging follow a branch. A run started from a tag or a commit has none.
+  const baseBranch =
+    baseRef === 'HEAD'
+      ? tryGit(top, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+      : tryGit(top, ['rev-parse', '--verify', '--quiet', `refs/heads/${baseRef}`]) || tryGit(top, ['rev-parse', '--verify', '--quiet', `refs/remotes/${baseRef}`])
+        ? baseRef
+        : undefined;
   const root = checkoutRoot(top, settings);
   const worktree = path.join(root, runId);
   const branch = `asm/${runId}`;
@@ -105,6 +125,9 @@ export function createCheckout(from: string, runId: string, settings: CheckoutSe
     branch,
     base,
     baseRef,
+    ...(baseBranch ? { baseBranch } : {}),
+    ...(settings.update || settings.when_done === 'merge' ? { update: true } : {}),
+    ...(settings.when_done === 'merge' ? { whenDone: 'merge' as const } : {}),
     ...(settings.setup ? { setup: settings.setup } : { ready: true }),
     ...(dirty ? { uncommitted: true } : {}),
   };
@@ -118,12 +141,165 @@ function repoOf(run: RunState): string | undefined {
 function saveWork(run: RunState): boolean {
   const c = run.checkout!;
   // The copy of the run's artifacts is ignored (see keepOutOfGit), so it is neither listed nor added.
-  if (!git(c.root, ['status', '--porcelain'])) return false;
-  git(c.root, ['add', '-A']);
   const subject = `${run.line.name}: ${run.request.split('\n')[0]!.slice(0, 60)}`;
-  const identity = tryGit(c.root, ['config', 'user.email']) ? [] : ['-c', 'user.name=assembly-line', '-c', 'user.email=assembly-line@localhost'];
-  git(c.root, [...identity, 'commit', '--quiet', '-m', `${subject}\n\nWork left uncommitted by assembly-line run ${run.id}.`]);
-  return true;
+  return commitAll(c.root, `${subject}\n\nWork left uncommitted by assembly-line run ${run.id}.`);
+}
+
+function unmerged(dir: string): string[] {
+  return (tryGit(dir, ['diff', '--name-only', '--diff-filter=U']) ?? '').split('\n').filter(Boolean);
+}
+
+function hasMarkers(file: string): boolean {
+  if (!fs.existsSync(file)) return false;
+  return /^(<{7} |>{7} )/m.test(fs.readFileSync(file, 'utf8'));
+}
+
+export type SyncResult =
+  /** The run's branch holds everything on the branch it started from. */
+  | { state: 'current'; settled?: boolean }
+  | { state: 'merged'; from: string; commits: number }
+  /** The two changed the same places. With `leave`, the files hold both versions between conflict markers. */
+  | { state: 'conflict'; from: string; files: string[]; left: boolean }
+  | { state: 'none'; why: string };
+
+/**
+ * Merge what has landed on the branch a run started from into the run's own branch.
+ * On a clash, `leave` keeps the half-done merge in the checkout for the builder to settle;
+ * the next call finishes it once the conflict markers are gone.
+ */
+export function syncWithBase(run: RunState, opts: { leave?: boolean } = {}): SyncResult {
+  const c = run.checkout!;
+  const from = c.baseBranch;
+  if (!from) return { state: 'none', why: `the run started from "${c.baseRef}", which is not a branch` };
+  let settled = false;
+  if (tryGit(c.root, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])) {
+    const files = [...new Set([...(c.conflicts ?? []), ...unmerged(c.root)])].filter((f) => hasMarkers(path.join(c.root, f)));
+    if (files.length) {
+      if (opts.leave) return { state: 'conflict', from, files, left: true };
+      git(c.root, ['merge', '--abort']);
+      c.conflicts = undefined;
+      return { state: 'conflict', from, files, left: false };
+    }
+    git(c.root, ['add', '-A']);
+    git(c.root, [...ident(c.root), 'commit', '--quiet', '--no-edit']);
+    c.conflicts = undefined;
+    settled = true;
+  }
+  // A branch of a remote is fetched first, as far as the network allows.
+  if (!tryGit(c.root, ['rev-parse', '--verify', '--quiet', `refs/heads/${from}`]) && from.includes('/')) {
+    const [remote, ...rest] = from.split('/');
+    tryGit(c.root, ['fetch', '--quiet', remote!, rest.join('/')]);
+  }
+  const tip = tryGit(c.root, ['rev-parse', '--verify', '--quiet', `${from}^{commit}`]);
+  if (!tip) return { state: 'none', why: `branch "${from}" no longer exists` };
+  const behind = Number(git(c.root, ['rev-list', '--count', `HEAD..${tip}`]));
+  if (behind === 0) return { state: 'current', ...(settled ? { settled } : {}) };
+  commitAll(c.root, `${run.line.name}: work so far\n\nCommitted by assembly-line run ${run.id} before merging ${from}.`);
+  try {
+    execFileSync('git', [...ident(c.root), 'merge', '--no-ff', '--no-edit', '-m', `Merge ${from} into ${c.branch}`, tip], { cwd: c.root, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    const files = unmerged(c.root);
+    if (!files.length) {
+      tryGit(c.root, ['merge', '--abort']);
+      const err = e as Error & { stderr?: Buffer; stdout?: Buffer };
+      throw new UserError(`git could not merge ${from} into ${c.branch}: ${(err.stderr?.toString().trim() || err.stdout?.toString().trim() || err.message).split('\n').pop()}`);
+    }
+    if (opts.leave) {
+      c.conflicts = files;
+      return { state: 'conflict', from, files, left: true };
+    }
+    git(c.root, ['merge', '--abort']);
+    return { state: 'conflict', from, files, left: false };
+  }
+  return { state: 'merged', from, commits: behind };
+}
+
+/**
+ * Move the branch a run started from up to the run's finished work. Only ever a
+ * fast-forward: if that branch has moved since the run was last brought up to date,
+ * nothing changes and the reason is returned.
+ */
+export function landOnBase(run: RunState, branch: string): { merged: string } | { notMerged: string } {
+  const c = run.checkout!;
+  const repo = repoOf(run);
+  const base = c.baseBranch;
+  if (!repo) return { notMerged: `${run.projectDir} is no longer a git repository` };
+  if (!base) return { notMerged: `the run started from "${c.baseRef}", which is not a branch` };
+  if (!tryGit(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${base}`])) return { notMerged: `"${base}" is a branch of a remote; push ${branch} and merge it there` };
+  const tip = tryGit(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (!tip) return { notMerged: `branch ${branch} is gone` };
+  const old = git(repo, ['rev-parse', `refs/heads/${base}`]);
+  if (old === tip) return { merged: base };
+  if (tryGit(repo, ['merge-base', '--is-ancestor', old, tip]) === undefined) return { notMerged: `${base} moved on while the run was finishing; "asm checkout update ${run.id}" brings the run up to date and tries again` };
+  // Where the branch is checked out, its files must move with it.
+  const trees = (tryGit(repo, ['worktree', 'list', '--porcelain']) ?? '').split('\n\n');
+  const holder = trees.find((t) => t.split('\n').includes(`branch refs/heads/${base}`));
+  const dir = holder?.split('\n').find((l) => l.startsWith('worktree '))?.slice('worktree '.length);
+  try {
+    if (dir) execFileSync('git', ['merge', '--ff-only', '--quiet', tip], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    else execFileSync('git', ['update-ref', `refs/heads/${base}`, tip, old], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    const err = e as Error & { stderr?: Buffer };
+    const why = (err.stderr?.toString().trim() || err.message).split('\n').filter((l) => !/^(Aborting|Updating)/.test(l.trim()))[0] ?? 'git refused';
+    return { notMerged: `${base} could not be moved up to ${branch}: ${why.replace(/^error: /, '')}` };
+  }
+  return { merged: base };
+}
+
+export interface StepTree {
+  root: string;
+  dir: string;
+  branch: string;
+}
+
+/** A copy of a run's checkout for one step, so several steps can change files at the same time. */
+export function addStepTree(run: RunState, n: number): StepTree {
+  const c = run.checkout!;
+  const parent = path.join(path.dirname(c.root), `${run.id}.steps`);
+  const root = path.join(parent, String(n));
+  const branch = `asm/${run.id}-s${n}`;
+  // Leftovers of an attempt that was interrupted.
+  if (exists(root)) {
+    tryGit(c.root, ['worktree', 'remove', '--force', root]);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  tryGit(c.root, ['worktree', 'prune']);
+  tryGit(c.root, ['branch', '-D', branch]);
+  fs.mkdirSync(parent, { recursive: true });
+  fs.copyFileSync(path.join(path.dirname(c.root), POINTER), path.join(parent, POINTER));
+  git(c.root, ['worktree', 'add', '--quiet', '-b', branch, root, 'HEAD']);
+  const real = fs.realpathSync(root);
+  return { root: real, dir: path.join(real, path.relative(c.root, c.dir)), branch };
+}
+
+/** Bring a step's work into the run's checkout. On a clash with another step nothing is brought in. */
+export function landStep(run: RunState, tree: StepTree, message: string): { ok: true; changed: boolean } | { ok: false; files: string[] } {
+  const c = run.checkout!;
+  commitAll(tree.root, message);
+  if (Number(git(c.root, ['rev-list', '--count', `HEAD..${tree.branch}`])) === 0) return { ok: true, changed: false };
+  try {
+    execFileSync('git', [...ident(c.root), 'merge', '--no-ff', '--no-edit', '-m', message, tree.branch], { cwd: c.root, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch {
+    const files = unmerged(c.root);
+    tryGit(c.root, ['merge', '--abort']);
+    return { ok: false, files };
+  }
+  return { ok: true, changed: true };
+}
+
+export function dropStepTree(run: RunState, tree: StepTree): void {
+  const c = run.checkout!;
+  tryGit(c.root, ['worktree', 'remove', '--force', tree.root]);
+  fs.rmSync(tree.root, { recursive: true, force: true });
+  tryGit(c.root, ['worktree', 'prune']);
+  tryGit(c.root, ['branch', '-D', tree.branch]);
+  // The folder that held the copies goes with the last of them.
+  const parent = path.dirname(tree.root);
+  try {
+    if (fs.readdirSync(parent).every((name) => name === POINTER)) fs.rmSync(parent, { recursive: true, force: true });
+  } catch {
+    // Already gone.
+  }
 }
 
 /**
