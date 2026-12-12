@@ -1,4 +1,4 @@
-import type { RunEvent } from './types.js';
+import type { RunEvent, RunState } from './types.js';
 import type { Project } from './app.js';
 import { listRunIds, loadRun, readEvents } from './store.js';
 import { money } from './util.js';
@@ -52,7 +52,7 @@ export interface Stats {
   models: ModelStats[];
 }
 
-export function collectStats(project: Project, opts: { line?: string } = {}): Stats {
+export function collectStats(project: Project, opts: { line?: string; visible?: (run: RunState) => boolean } = {}): Stats {
   const lines = new Map<string, LineStats>();
   const models = new Map<string, ModelStats>();
   const model = (harness: unknown, name: unknown): ModelStats => {
@@ -66,6 +66,7 @@ export function collectStats(project: Project, opts: { line?: string } = {}): St
   for (const id of listRunIds(project.dir)) {
     const run = loadRun(project.dir, id);
     if (opts.line && run.line.name !== opts.line && run.line.ref !== opts.line) continue;
+    if (opts.visible && !opts.visible(run)) continue;
     const ls = lines.get(run.line.name) ?? { line: run.line.name, runs: 0, done: 0, failed: 0, open: 0, doneMs: 0, reworks: 0, costUsd: 0 };
     lines.set(run.line.name, ls);
     const events: RunEvent[] = readEvents(project.dir, id);

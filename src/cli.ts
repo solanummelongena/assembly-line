@@ -8,16 +8,20 @@ import {
 } from './app.js';
 import { checkName, initCatalog, isGitSource, listTemplates, removeClone, updateCatalog } from './catalog.js';
 import { editCatalogEntries, repoConfigFile, userConfigFile } from './config.js';
+import { fetchTicket, ticketRequest } from './connect.js';
 import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun } from './engine.js';
 import { testLines } from './fixture.js';
 import { findBinary, harnessSpecs, isAllowed, isReady } from './harness.js';
 import { installFrontDoor, installTargets } from './install.js';
 import { instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
 import { serveMcp } from './mcp.js';
+import { login, remote } from './remote.js';
+import { DEFAULT_SERVER_CONFIG, type Role, type ServerConfig, addToken, loadServerConfig, removeToken, saveServerConfig, serverConfigFile } from './server/auth.js';
+import { listen } from './server/index.js';
 import { collectStats, describeStats } from './stats.js';
 import { listRunIds, loadRun, packetPath } from './store.js';
 import type { RunState } from './types.js';
-import { UserError, exists, findProjectDir, whoami, writeFile } from './util.js';
+import { UserError, exists, findProjectDir, slugify, whoami, writeFile } from './util.js';
 
 const HELP = `asm - run work end to end through gated, shareable lines
 
@@ -48,6 +52,8 @@ Catalogs (where shared templates live)
 
 Runs
   asm run <line> "<request>" [--param k=v] [--auto] [--host <harness>] [--harness <name>]
+  asm run <line> --ticket github:owner/repo#12 | jira:KEY-1 | linear:ENG-1
+                                      take the request from a ticket, and report back on it
   asm status [<run>] [--all]          where a run stands and what it needs next
   asm log [<run>]                     the run's audit trail
   asm approve [<run>] [--note "..."]  sign off at a gate
@@ -58,6 +64,15 @@ Runs
                                       pick up a failed or cancelled run (--force: one stuck as running)
   asm cancel [<run>]
   asm stats [--line <name>]           how runs ended, and time and pass rate per model
+
+Shared server (web page, permissions, chat apps on the web)
+  asm server init [<name>=<dir> ...] [--auth tokens|header|none] [--url <public address>]
+  asm server add <name> <dir>         serve another project
+  asm server token <user> [--role viewer|runner|approver|admin] [--name <label>] [--revoke]
+  asm server show                     the settings in effect, without secrets
+  asm serve [--port 4680] [--host 127.0.0.1] [--config <file>]
+  asm login <address> --token <token> [--project <name>]
+  asm remote <command>                the run commands above, against the server ("asm remote help")
 
 Other
   asm mcp [--project <dir>]           serve these commands to chat apps over MCP
@@ -73,6 +88,15 @@ const OPTIONS = {
   force: { type: 'boolean' },
   flatten: { type: 'boolean' },
   mcp: { type: 'boolean' },
+  revoke: { type: 'boolean' },
+  port: { type: 'string' },
+  config: { type: 'string' },
+  role: { type: 'string' },
+  token: { type: 'string' },
+  auth: { type: 'string' },
+  url: { type: 'string' },
+  by: { type: 'string' },
+  ticket: { type: 'string' },
   repo: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean', short: 'v' },
@@ -388,11 +412,19 @@ async function cmdLine(project: Project, sub: string | undefined, args: string[]
 
 async function cmdRun(project: Project, args: string[], flags: Flags): Promise<void> {
   const ref = need(args[0], 'line to run');
-  const request = args.slice(1).join(' ').trim() || (process.stdin.isTTY ? '' : fs.readFileSync(0, 'utf8').trim());
+  let request = args.slice(1).join(' ').trim() || (process.stdin.isTTY || flags.ticket ? '' : fs.readFileSync(0, 'utf8').trim());
   const line = resolveLine(ref, project.ctx);
+  let ticket;
+  if (flags.ticket) {
+    const got = await fetchTicket(project.loaded.config, flags.ticket);
+    ticket = got.ticket;
+    request = ticketRequest(got.ticket, got.body, request);
+    say(flags)?.(`Read ${got.ticket.kind} ticket ${got.ticket.ref}: ${got.ticket.title}`);
+  }
   const run = startRun({
     line,
     request,
+    ticket,
     params: parseParams(flags.param),
     projectDir: project.dir,
     host: flags.host !== undefined,
@@ -418,11 +450,109 @@ function parseOutputs(pairs: string[] | undefined): Record<string, string> {
   return out;
 }
 
+function serverSummary(cfg: ServerConfig, file: string): string {
+  const out = [`Server settings: ${file}`, '', 'Projects'];
+  for (const p of cfg.projects) out.push(`  ${p.name.padEnd(20)} ${p.dir}`);
+  out.push('', `Sign-in: ${cfg.auth.mode === 'tokens' ? 'API tokens' : cfg.auth.mode === 'header' ? `single sign-on header "${cfg.auth.header}" from ${cfg.auth.trusted_proxies.join(', ')}, and API tokens` : 'off (this machine only)'}`);
+  out.push(`People not listed below get the role: ${cfg.default_role}`);
+  if (cfg.public_url) out.push(`Public address: ${cfg.public_url}`);
+  out.push('', 'People');
+  const users = Object.entries(cfg.users);
+  if (!users.length) out.push('  (none yet: "asm server token <user> --role admin")');
+  for (const [user, u] of users) {
+    const tokens = cfg.tokens.filter((t) => t.user === user).map((t) => t.name);
+    out.push(`  ${user.padEnd(28)} ${(u.role ?? cfg.default_role).padEnd(9)} ${u.groups?.length ? `groups: ${u.groups.join(', ')}  ` : ''}${tokens.length ? `tokens: ${tokens.join(', ')}` : ''}`.trimEnd());
+  }
+  if (cfg.rules.length) {
+    out.push('', 'Rules');
+    for (const r of cfg.rules) out.push(`  ${r.lines.padEnd(28)} ${(['view', 'run', 'approve'] as const).filter((k) => r[k]).map((k) => `${k}: ${r[k]!.join(', ')}`).join('; ')}`);
+  }
+  if (cfg.separate_approver) out.push('', 'A required sign-off must come from someone other than the person who started the run.');
+  if (cfg.slack) out.push('', `Slack approvals: on, ${Object.keys(cfg.slack.users ?? {}).length} linked account(s)`);
+  return out.join('\n');
+}
+
+async function cmdServer(sub: string | undefined, args: string[], flags: Flags): Promise<void> {
+  const file = flags.config ? path.resolve(flags.config) : serverConfigFile();
+  switch (sub) {
+    case 'init': {
+      if (exists(file)) throw new UserError(`${file} already exists. Edit it, or add projects with "asm server add <name> <dir>".`);
+      const projects = args.map((pair) => {
+        const eq = pair.indexOf('=');
+        if (eq <= 0) throw new UserError(`Projects are given as name=dir, got "${pair}"`);
+        return { name: pair.slice(0, eq), dir: path.resolve(pair.slice(eq + 1)) };
+      });
+      if (!projects.length) {
+        const dir = findProjectDir();
+        projects.push({ name: slugify(path.basename(dir)) || 'project', dir });
+      }
+      const mode = flags.auth ?? 'tokens';
+      if (mode !== 'tokens' && mode !== 'header' && mode !== 'none') throw new UserError('--auth must be tokens, header or none');
+      const cfg: ServerConfig = { ...structuredClone(DEFAULT_SERVER_CONFIG), projects, auth: { ...DEFAULT_SERVER_CONFIG.auth, mode }, ...(flags.url ? { public_url: flags.url } : {}) };
+      saveServerConfig(cfg, file);
+      loadServerConfig(file);
+      print(`Wrote ${file}\n`);
+      print(mode === 'none'
+        ? 'Sign-in is off, so the server only answers on this machine. Start it with "asm serve".'
+        : 'Next: create yourself a token with "asm server token <your-email> --role admin", then "asm serve".');
+      return;
+    }
+    case 'add': {
+      const cfg = loadServerConfig(file);
+      const name = need(args[0], 'project name');
+      const dir = path.resolve(need(args[1], 'project directory'));
+      if (cfg.projects.some((p) => p.name === name)) throw new UserError(`There is already a project named "${name}".`);
+      cfg.projects.push({ name, dir });
+      saveServerConfig(cfg, file);
+      loadServerConfig(file);
+      return print(`Added project ${name} (${dir}). Restart the server to pick it up.`);
+    }
+    case 'token': {
+      const cfg = loadServerConfig(file);
+      const user = need(args[0], 'user (usually an email address)').toLowerCase();
+      const name = flags.name ?? 'default';
+      if (flags.revoke) {
+        if (!removeToken(cfg, user, name)) throw new UserError(`${user} has no token named "${name}".`);
+        saveServerConfig(cfg, file);
+        return print(`Revoked ${user}'s token "${name}". Restart the server for this to take effect.`);
+      }
+      const token = addToken(cfg, user, name, flags.role as Role | undefined);
+      saveServerConfig(cfg, file);
+      print(`Token for ${user} (${cfg.users[user]!.role}), shown once:\n\n  ${token}\n`);
+      print('Paste it into the web page, or run: asm login <server address> --token <token>');
+      print('Restart the server if it is already running.');
+      return;
+    }
+    case 'show':
+      return print(serverSummary(loadServerConfig(file), file));
+    default:
+      throw new UserError('Use "asm server init", "add", "token" or "show". See "asm --help".');
+  }
+}
+
+async function cmdServe(flags: Flags): Promise<void> {
+  const file = flags.config ? path.resolve(flags.config) : serverConfigFile();
+  const cfg = loadServerConfig(file);
+  const port = flags.port === undefined ? 4680 : Number(flags.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new UserError('--port must be a number between 0 and 65535');
+  const host = flags.host ?? '127.0.0.1';
+  const { url } = await listen(cfg, { port, host }, { log: (line) => process.stderr.write(`${new Date().toISOString()} ${line}\n`), localUser: whoami(process.cwd()) });
+  print(`Assembly line is serving ${cfg.projects.map((p) => p.name).join(', ')} at ${url}`);
+  print(cfg.auth.mode === 'none' ? 'Sign-in is off: anyone using this machine is an admin.' : `Sign-in: ${cfg.auth.mode === 'tokens' ? 'API tokens' : 'single sign-on header, and API tokens'}.`);
+  if (host === '127.0.0.1' && cfg.auth.mode !== 'none') print('Listening on this machine only. Put it behind your HTTPS proxy, or pass --host 0.0.0.0 on a trusted network.');
+  print('Press Ctrl+C to stop.');
+  await new Promise(() => undefined);
+}
+
 async function main(): Promise<void> {
   const { values: flags, positionals } = parseArgs({ options: OPTIONS, allowPositionals: true, strict: true });
   const [cmd, ...rest] = positionals;
   if (flags.version) return print('0.1.0');
   if (flags.help || !cmd || cmd === 'help') return print(HELP);
+  if (cmd === 'server') return cmdServer(rest[0], rest.slice(1), flags);
+  if (cmd === 'serve') return cmdServe(flags);
+  if (cmd === 'login') return print(await login(need(rest[0], 'server address'), { token: flags.token ?? process.env.ASM_TOKEN, project: flags.project }));
+  if (cmd === 'remote') return print(await remote(rest, flags, (line) => process.stderr.write(line + '\n')));
 
   const projectDir = flags.project ? path.resolve(flags.project) : cmd === 'init' ? process.cwd() : findProjectDir();
   if (cmd === 'mcp') return serveMcp(projectDir);
@@ -500,6 +630,12 @@ async function main(): Promise<void> {
       throw new UserError(`Unknown command "${cmd}". See "asm --help".`);
   }
 }
+
+// Output piped into something that stops reading early (such as `head`) is not an error.
+process.stdout.on('error', (e: NodeJS.ErrnoException) => {
+  if (e.code === 'EPIPE') process.exit(0);
+  throw e;
+});
 
 main().catch((e: unknown) => {
   if (e instanceof UserError || (e as { code?: string }).code?.startsWith('ERR_PARSE_ARGS')) {

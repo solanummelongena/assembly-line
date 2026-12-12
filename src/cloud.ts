@@ -111,6 +111,9 @@ export async function invokeCloud(req: InvokeRequest): Promise<InvokeResult> {
       if ((spec.failed ?? []).includes(status)) {
         return done({ exitCode: 1, error: `${name} job ${vars.id} ended as ${status}${first(state, spec.summary) ? `: ${first(state, spec.summary)}` : ''}` });
       }
+      if (req.signal?.aborted) {
+        return done({ error: `stopped waiting because the run was cancelled (${name} job ${vars.id} may still be running there)` });
+      }
       if (Date.now() - started > req.timeoutMs) {
         return done({ timedOut: true, error: `stopped after ${Math.round(req.timeoutMs / 60000)} minutes without finishing (${name} job ${vars.id})` });
       }

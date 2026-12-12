@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { LineDoc, ResolvedLine, RunState, Station } from './types.js';
 import { type Catalog, listTemplates } from './catalog.js';
 import { type LoadedConfig, loadConfig } from './config.js';
+import { type ConnectOptions, makeNotifier } from './connect.js';
 import { type EngineDeps, currentStation, nextStep } from './engine.js';
 import { harnessSpecs, invokeHarness, isReady, type Invoker } from './harness.js';
 import { type LineContext, instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
@@ -22,7 +23,13 @@ export function openProject(dir: string): Project {
   return { dir, loaded, ctx: { projectDir: dir, catalogs: loaded.catalogs } };
 }
 
-export function depsFor(project: Project, run: RunState | undefined, say?: (m: string) => void, invoke: Invoker = invokeHarness): EngineDeps {
+export interface DepsExtra {
+  /** Who is acting, when it is not the person at this machine (a shared server passes the signed-in user). */
+  actor?: string;
+  connect?: ConnectOptions;
+}
+
+export function depsFor(project: Project, run: RunState | undefined, say?: (m: string) => void, invoke: Invoker = invokeHarness, extra: DepsExtra = {}): EngineDeps {
   const cfg = structuredClone(project.loaded.config);
   if (run?.options.harness) cfg.routing.default = { ...cfg.routing.default, harness: run.options.harness };
   const specs = harnessSpecs(cfg);
@@ -35,8 +42,9 @@ export function depsFor(project: Project, run: RunState | undefined, say?: (m: s
       if (!cache.has(id)) cache.set(id, isReady(specs[id]));
       return cache.get(id)!;
     },
-    actor: whoami(project.dir),
+    actor: extra.actor ?? whoami(project.dir),
     say,
+    notify: makeNotifier(cfg, extra.connect),
   };
 }
 

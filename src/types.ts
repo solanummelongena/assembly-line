@@ -249,7 +249,36 @@ export interface Config {
   pricing: Record<string, { input: number; output: number }>;
   /** Shell commands run around stations. A failing `before_station` hook stops the run. */
   hooks: Partial<Record<HookEvent, string[]>>;
+  /** Chat and ticket systems. Secrets are named by environment variable, never written here. */
+  connectors?: Connectors;
   catalogs: CatalogEntry[];
+}
+
+export interface Connectors {
+  slack?: {
+    /** Environment variable holding an incoming-webhook address. Enough for notifications. */
+    webhook_env?: string;
+    /** Environment variable holding a bot token. With `channel`, messages carry Approve and Reject buttons. */
+    token_env?: string;
+    channel?: string;
+    api_url?: string;
+  };
+  github?: { token_env?: string; api_url?: string };
+  jira?: { base_url: string; email_env?: string; token_env?: string };
+  linear?: { key_env?: string; api_url?: string };
+  /** Comment on the run's ticket when it waits at a gate or finishes. On unless set to false. */
+  comment_on_ticket?: boolean;
+}
+
+/** The ticket a run was started from. */
+export interface Ticket {
+  kind: 'github' | 'jira' | 'linear';
+  /** As the person wrote it: `owner/repo#12`, `KEY-1`, `ENG-1`. */
+  ref: string;
+  title: string;
+  url?: string;
+  /** The ticket system's own id, when comments need it. */
+  id?: string;
 }
 
 export type HookEvent = 'before_station' | 'after_station' | 'on_gate' | 'on_finish';
@@ -315,6 +344,8 @@ export interface RunState {
   failure?: string;
   /** Running total of what the harnesses reported for this run. */
   cost?: Usage;
+  /** The ticket this run was started from, if any. */
+  ticket?: Ticket;
   /** Set once the on_finish hooks have run for the current outcome. */
   finishNotified?: boolean;
   createdAt: string;

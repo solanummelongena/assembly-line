@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunState, Station, StationState, Step, Target, Usage } from './types.js';
+import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunState, Station, StationState, Step, Target, Ticket, Usage } from './types.js';
 import { type Invoker } from './harness.js';
 import { instantiate, shellLogName } from './line.js';
+import { OWN_GROUP, stop, track } from './proc.js';
 import { type PacketExtras, buildPacket, capturesReply, parseSteps, parseVerdict, previousDir } from './packet.js';
 import { type RouteContext, resolveTargets } from './routing.js';
 import { artifactPath, artifactsDir, logEvent, newRunId, packetPath, saveRun, spentSince } from './store.js';
@@ -13,6 +14,7 @@ export interface ShellOptions {
   cwd: string;
   env: Record<string, string>;
   timeoutMs: number;
+  signal?: AbortSignal;
 }
 export type ShellRunner = (command: string, opts: ShellOptions) => Promise<{ code: number | null; output: string }>;
 
@@ -29,6 +31,10 @@ export interface EngineDeps {
   shell?: ShellRunner;
   /** Waits between rate-limit retries. Replaced in tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Fires when someone cancels the run while it is being worked on. In-flight agents and commands are stopped. */
+  signal?: AbortSignal;
+  /** Tells chat and ticket systems that a run waits at a gate or has ended. The engine itself never uses the network. */
+  notify?: (event: 'gate' | 'finish', run: RunState, st?: Station) => Promise<void>;
 }
 
 export interface StartOptions {
@@ -41,6 +47,7 @@ export interface StartOptions {
   auto?: boolean;
   harness?: string;
   actor: string;
+  ticket?: Ticket;
 }
 
 /** Create a run. The line is copied into it, so later template changes do not affect it. */
@@ -65,9 +72,14 @@ export function startRun(opts: StartOptions): RunState {
     createdAt: now,
     updatedAt: now,
     createdBy: opts.actor,
+    ...(opts.ticket ? { ticket: opts.ticket } : {}),
   };
   saveRun(run);
-  logEvent(run, { type: 'run.started', actor: opts.actor, data: { line: run.line.ref, lineage: run.line.lineage, request: run.request, params: run.params } });
+  logEvent(run, {
+    type: 'run.started',
+    actor: opts.actor,
+    data: { line: run.line.ref, lineage: run.line.lineage, request: run.request, params: run.params, ...(opts.ticket ? { ticket: `${opts.ticket.kind}:${opts.ticket.ref}` } : {}) },
+  });
   return run;
 }
 
@@ -99,6 +111,13 @@ function next(run: RunState): void {
 
 const HOOK_TIMEOUT_MS = 60000;
 
+/** Thrown from deep inside a station when the run is cancelled mid-flight; `advance` turns it into a cancelled run. */
+class Cancelled extends Error {}
+
+function stopIfCancelled(deps: EngineDeps): void {
+  if (deps.signal?.aborted) throw new Cancelled();
+}
+
 const defaultShell: ShellRunner = (command, opts) =>
   new Promise((resolve) => {
     const child = spawn(command, {
@@ -106,13 +125,21 @@ const defaultShell: ShellRunner = (command, opts) =>
       cwd: opts.cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, ...opts.env },
+      ...OWN_GROUP,
     });
+    track(child);
     let output = '';
     const timer = setTimeout(() => {
       const secs = Math.round(opts.timeoutMs / 1000);
       output += `\n[stopped after ${secs >= 120 ? `${Math.round(secs / 60)} minutes` : `${secs} seconds`}]\n`;
-      child.kill('SIGKILL');
+      stop(child);
     }, opts.timeoutMs);
+    const onAbort = () => {
+      output += '\n[stopped because the run was cancelled]\n';
+      stop(child);
+    };
+    if (opts.signal?.aborted) onAbort();
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (d: Buffer) => (output += d.toString()));
     child.stderr.on('data', (d: Buffer) => (output += d.toString()));
     child.on('error', (e) => (output += `\n[could not start: ${e.message}]\n`));
@@ -156,6 +183,17 @@ async function runHooks(run: RunState, deps: EngineDeps, event: HookEvent, st?: 
     }
   }
   return failure;
+}
+
+/** Tell the outside world. A chat or ticket system being down must never stop a run. */
+async function tell(run: RunState, deps: EngineDeps, event: 'gate' | 'finish', st?: Station): Promise<void> {
+  if (!deps.notify) return;
+  try {
+    await deps.notify(event, run, st);
+  } catch (e) {
+    logEvent(run, { type: 'notify.failed', station: st?.id, data: { event, error: (e as Error).message } });
+    deps.say?.(`    could not send the ${event} notification: ${(e as Error).message}`);
+  }
 }
 
 /** The station's own job is done; move to its gate, or on to the next station. */
@@ -367,10 +405,12 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
         allLimited = false;
         continue;
       }
+      stopIfCancelled(deps);
       const res = await deps.invoke({
         harness: target.harness, spec, prompt: packet, cwd: run.projectDir,
         workspace: st.workspace ?? 'read', model: target.model, timeoutMs,
         branch: `asm/${run.id}-${st.id.replace(/[^a-z0-9-]/gi, '-')}-${ss.attempts}${d.extras?.step ? `-${d.extras.step.index}` : ''}`,
+        signal: deps.signal,
       });
       const usage = priced(deps.cfg, target.model, res.usage);
       const spend = usage
@@ -392,6 +432,7 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
         type: 'harness.finished', station: st.id,
         data: { ...meta, ...spend, ok: false, exitCode: res.exitCode, durationMs: res.durationMs, error: res.error, reason },
       });
+      stopIfCancelled(deps);
       const why = res.error ?? (res.stderr.trim().split('\n').slice(-3).join(' ') || `exit code ${res.exitCode}`);
       detail = `${spec.label ?? target.harness} could not finish station "${st.id}": ${why}`;
       if (timedOut) return { ok: false, detail };
@@ -406,7 +447,11 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
     const minutes = deps.cfg.limits.rate_limit_wait_minutes ?? 5;
     logEvent(run, { type: 'harness.waiting', station: st.id, data: { minutes, round: round + 1 } });
     deps.say?.(`    every harness is rate limited; waiting ${minutes} minute(s) before trying again (${round + 1}/${rounds - 1})`);
-    await (deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(minutes * 60000);
+    await Promise.race([
+      (deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref())))(minutes * 60000),
+      new Promise<void>((r) => deps.signal?.addEventListener('abort', () => r(), { once: true })),
+    ]);
+    stopIfCancelled(deps);
   }
   return { ok: false, detail };
 }
@@ -635,8 +680,9 @@ async function doShellStation(run: RunState, st: Station, deps: EngineDeps): Pro
   deps.say?.(`  ${st.id}: $ ${st.run}`);
   saveRun(run);
   const timeoutMs = (st.timeout_minutes ?? deps.cfg.limits.station_timeout_minutes) * 60000;
-  const { code, output } = await (deps.shell ?? defaultShell)(st.run!, { cwd: run.projectDir, env: shellEnv(run, st), timeoutMs });
+  const { code, output } = await (deps.shell ?? defaultShell)(st.run!, { cwd: run.projectDir, env: shellEnv(run, st), timeoutMs, signal: deps.signal });
   writeFile(artifactPath(run, shellLogName(st)), output);
+  stopIfCancelled(deps);
   if (code === 0) {
     await finishWork(run, st, deps);
     return;
@@ -658,7 +704,31 @@ function gateIsAutomatic(run: RunState, st: Station): boolean {
 
 /** Run stations until the run finishes, fails, or needs a person or the host session. */
 export async function advance(run: RunState, deps: EngineDeps): Promise<RunState> {
+  try {
+    await work(run, deps);
+  } catch (e) {
+    if (!(e instanceof Cancelled)) throw e;
+    run.status = 'cancelled';
+    logEvent(run, { type: 'run.cancelled', actor: deps.actor, data: { station: currentStation(run)?.id, midFlight: true } });
+    deps.say?.('Run cancelled.');
+    saveRun(run);
+    await runHooks(run, deps, 'on_finish');
+    await tell(run, deps, 'finish');
+    return run;
+  }
+  saveRun(run);
+  if ((run.status === 'done' || run.status === 'failed') && !run.finishNotified) {
+    run.finishNotified = true;
+    saveRun(run);
+    await runHooks(run, deps, 'on_finish');
+    await tell(run, deps, 'finish');
+  }
+  return run;
+}
+
+async function work(run: RunState, deps: EngineDeps): Promise<void> {
   for (;;) {
+    stopIfCancelled(deps);
     if (run.status === 'done' || run.status === 'failed' || run.status === 'cancelled') break;
     if (run.status === 'awaiting-host') break;
     const st = currentStation(run);
@@ -682,6 +752,7 @@ export async function advance(run: RunState, deps: EngineDeps): Promise<RunState
         logEvent(run, { type: 'gate.waiting', station: st.id });
         saveRun(run);
         await runHooks(run, deps, 'on_gate', st);
+        await tell(run, deps, 'gate', st);
       }
       break;
     }
@@ -704,13 +775,6 @@ export async function advance(run: RunState, deps: EngineDeps): Promise<RunState
     }
     saveRun(run);
   }
-  saveRun(run);
-  if ((run.status === 'done' || run.status === 'failed') && !run.finishNotified) {
-    run.finishNotified = true;
-    saveRun(run);
-    await runHooks(run, deps, 'on_finish');
-  }
-  return run;
 }
 
 export interface HostResult {
@@ -822,6 +886,7 @@ export async function cancel(run: RunState, deps: EngineDeps): Promise<RunState>
   logEvent(run, { type: 'run.cancelled', actor: deps.actor });
   saveRun(run);
   await runHooks(run, deps, 'on_finish');
+  await tell(run, deps, 'finish');
   return run;
 }
 

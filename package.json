@@ -9,6 +9,7 @@
   },
   "files": [
     "dist/src",
+    "web",
     "catalog"
   ],
   "engines": {

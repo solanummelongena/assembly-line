@@ -1,20 +1,38 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { depsFor, describeLine, describeRun, listRunnable, openProject, type Project } from './app.js';
-import { completeHostStation, currentStation, decide, advance, startRun } from './engine.js';
+import { completeHostStation, currentStation, decide, advance, startRun, type EngineDeps } from './engine.js';
 import { resolveLine } from './line.js';
 import { artifactPath, loadRun, packetPath } from './store.js';
+import type { ResolvedLine, RunState } from './types.js';
 import { UserError, exists, whoami } from './util.js';
 
-// A small Model Context Protocol server over stdio, so chat apps without a
-// shell can drive runs. The app's own model does the agent stations: it reads
-// the work packet, then hands the outputs back as text.
+// A small Model Context Protocol server, so chat apps without a shell can drive runs.
+// Over stdio it serves one person on their own machine. The shared server exposes the
+// same tools over HTTP, with the caller's identity and permissions passed in as context.
+
+export interface McpContext {
+  /** Who is calling, for the audit trail. Defaults to the local git identity. */
+  actor?: string;
+  /** True when the caller is on another machine and cannot reach this one's files. */
+  remote?: boolean;
+  /** Throws a UserError when the caller may not see or work on runs of this line. */
+  guard?: (action: 'view' | 'run', line: Pick<ResolvedLine, 'name' | 'ref' | 'lineage'>) => void;
+  /** Throws a UserError when the caller may not decide the gate this run is waiting at. */
+  guardDecision?: (run: RunState) => void;
+  /** Runs engine work that may take minutes. The server does it in the background, with its own dependencies. */
+  launch?: (run: RunState, work: (deps: EngineDeps) => Promise<unknown>) => Promise<void>;
+  /** Can the machine holding the project launch an agent itself? */
+  canWork?: (deps: EngineDeps) => boolean;
+  /** Builds the engine's dependencies. The server supplies its own, with links and the caller's name. */
+  deps?: (project: Project, run: RunState | undefined) => EngineDeps;
+}
 
 interface Tool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  call: (args: Record<string, unknown>, project: Project) => Promise<string>;
+  call: (args: Record<string, unknown>, project: Project, ctx: McpContext) => Promise<string>;
 }
 
 const runArg = { run: { type: 'string', description: 'Run id or a unique part of it. Omit for the most recent run.' } };
@@ -23,17 +41,42 @@ function str(v: unknown): string | undefined {
   return typeof v === 'string' && v.length > 0 ? v : undefined;
 }
 
-function stationView(project: Project, runId?: string): string {
+function depsAs(project: Project, run: RunState | undefined, ctx: McpContext): EngineDeps {
+  return ctx.deps ? ctx.deps(project, run) : depsFor(project, run, undefined, undefined, { actor: ctx.actor });
+}
+
+function go(project: Project, ctx: McpContext, run: RunState, work: (deps: EngineDeps) => Promise<unknown>): Promise<unknown> {
+  return ctx.launch ? ctx.launch(run, work) : work(depsAs(project, run, ctx));
+}
+
+function open(project: Project, ctx: McpContext, runId?: string): RunState {
   const run = loadRun(project.dir, runId);
+  ctx.guard?.('view', run.line);
+  return run;
+}
+
+function stationView(project: Project, ctx: McpContext, runId?: string): string {
+  const run = open(project, ctx, runId);
   const st = currentStation(run);
   const parts = [describeRun(run)];
   if (run.status === 'awaiting-host' && st) {
     parts.push('', '--- work packet ---', fs.readFileSync(packetPath(run, st.id), 'utf8'));
-    parts.push(
-      'If you cannot write files yourself, pass each output as text to complete_station instead,',
-      'and use read_artifact to read the inputs.',
-    );
+    if (ctx.remote) {
+      parts.push(
+        'The paths above are on the server, which you cannot reach. Read each input with read_artifact,',
+        'and pass each output as text to complete_station.',
+      );
+      if (st.workspace === 'write') {
+        parts.push('This station changes project files, which cannot be done over this connection. It needs an agent on the server: ask for the run to be started with stations_by "server".');
+      }
+    } else {
+      parts.push(
+        'If you cannot write files yourself, pass each output as text to complete_station instead,',
+        'and use read_artifact to read the inputs.',
+      );
+    }
   }
+  if (run.status === 'running') parts.push('', 'The server is working on this run. Call get_run again in a little while.');
   return parts.join('\n');
 }
 
@@ -55,43 +98,51 @@ const TOOLS: Tool[] = [
   },
   {
     name: 'start_run',
-    description: 'Start a work order on a line. You do the agent stations yourself: after starting, read the work packet returned and follow it.',
+    description:
+      'Start a work order on a line. By default you do the agent stations yourself: read the work packet returned and follow it. With stations_by "server", agents on the machine that holds the project do them, and you only check progress and relay decisions.',
     inputSchema: {
       type: 'object',
       properties: {
         line: { type: 'string', description: 'Line name or template reference, from list_lines.' },
         request: { type: 'string', description: "What should be done, in the user's words." },
         params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Parameter values for the line.' },
+        stations_by: { type: 'string', enum: ['me', 'server'], description: 'Who does the agent stations. Omit to let the server choose.' },
       },
       required: ['line', 'request'],
     },
-    call: async (a, project) => {
+    call: async (a, project, ctx) => {
       const line = resolveLine(String(a.line), project.ctx);
+      ctx.guard?.('run', line);
+      if (a.stations_by !== undefined && a.stations_by !== 'me' && a.stations_by !== 'server') throw new UserError('stations_by must be "me" or "server"');
+      const probe = depsAs(project, undefined, ctx);
+      // On a shared server, prefer its own agents when it has any: a remote caller cannot change project files.
+      const byServer = a.stations_by ? a.stations_by === 'server' : !!ctx.remote && !!ctx.canWork?.(probe);
       const run = startRun({
         line,
         request: String(a.request ?? ''),
         params: (a.params as Record<string, string>) ?? {},
         projectDir: project.dir,
-        host: true,
-        hostHarness: 'mcp',
-        actor: whoami(project.dir),
+        host: !byServer,
+        hostHarness: byServer ? undefined : 'mcp',
+        auto: project.loaded.config.autonomy === 'auto',
+        actor: ctx.actor ?? whoami(project.dir),
       });
-      await advance(run, depsFor(project, run));
-      return stationView(project, run.id);
+      await go(project, ctx, run, (deps) => advance(run, deps));
+      return stationView(project, ctx, run.id);
     },
   },
   {
     name: 'get_run',
     description: 'Show where a run stands and what it needs next, including the work packet when a station is waiting for you.',
     inputSchema: { type: 'object', properties: runArg },
-    call: async (a, project) => stationView(project, str(a.run)),
+    call: async (a, project, ctx) => stationView(project, ctx, str(a.run)),
   },
   {
     name: 'read_artifact',
     description: 'Read a file a station produced (for example spec.md).',
     inputSchema: { type: 'object', properties: { ...runArg, name: { type: 'string' } }, required: ['name'] },
-    call: async (a, project) => {
-      const run = loadRun(project.dir, str(a.run));
+    call: async (a, project, ctx) => {
+      const run = open(project, ctx, str(a.run));
       const name = String(a.name);
       const known = new Set(run.line.stations.flatMap((s) => [...(s.outputs ?? []), `${s.id}.log`]));
       if (!known.has(name)) throw new UserError(`"${name}" is not an artifact of this run. Artifacts: ${[...known].join(', ')}`);
@@ -111,13 +162,16 @@ const TOOLS: Tool[] = [
         verdict: { type: 'string', enum: ['APPROVE', 'REVISE'], description: 'Only for stations that judge work.' },
       },
     },
-    call: async (a, project) => {
-      const run = loadRun(project.dir, str(a.run));
-      await completeHostStation(run, depsFor(project, run), {
-        outputs: (a.outputs as Record<string, string>) ?? {},
-        verdict: a.verdict as 'APPROVE' | 'REVISE' | undefined,
-      });
-      return stationView(project, run.id);
+    call: async (a, project, ctx) => {
+      const run = open(project, ctx, str(a.run));
+      ctx.guard?.('run', run.line);
+      await go(project, ctx, run, (deps) =>
+        completeHostStation(run, deps, {
+          outputs: (a.outputs as Record<string, string>) ?? {},
+          verdict: a.verdict as 'APPROVE' | 'REVISE' | undefined,
+        }),
+      );
+      return stationView(project, ctx, run.id);
     },
   },
   {
@@ -132,25 +186,27 @@ const TOOLS: Tool[] = [
       },
       required: ['decision'],
     },
-    call: async (a, project) => {
-      const run = loadRun(project.dir, str(a.run));
-      if (a.decision !== 'approve' && a.decision !== 'reject') throw new UserError('decision must be approve or reject');
-      await decide(run, depsFor(project, run), a.decision, str(a.feedback));
-      return stationView(project, run.id);
+    call: async (a, project, ctx) => {
+      const run = open(project, ctx, str(a.run));
+      const decision = a.decision;
+      if (decision !== 'approve' && decision !== 'reject') throw new UserError('decision must be approve or reject');
+      ctx.guardDecision?.(run);
+      await go(project, ctx, run, (deps) => decide(run, deps, decision, str(a.feedback)));
+      return stationView(project, ctx, run.id);
     },
   },
 ];
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
-interface Request {
+export interface McpRequest {
   jsonrpc: '2.0';
   id?: number | string | null;
   method: string;
   params?: Record<string, unknown>;
 }
 
-export async function handleMcp(msg: Request, projectDir: string): Promise<Record<string, unknown> | undefined> {
+export async function handleMcp(msg: McpRequest, projectDir: string, ctx: McpContext = {}): Promise<Record<string, unknown> | undefined> {
   const reply = (result: unknown) => ({ jsonrpc: '2.0', id: msg.id, result });
   const error = (code: number, message: string) => ({ jsonrpc: '2.0', id: msg.id ?? null, error: { code, message } });
   const isNotification = msg.id === undefined;
@@ -160,7 +216,7 @@ export async function handleMcp(msg: Request, projectDir: string): Promise<Recor
       return reply({
         protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'assembly-line', version: '0.1.0' },
+        serverInfo: { name: 'assembly-line', version: '0.2.0' },
         instructions:
           'Runs work through gated lines. Start with list_lines, then start_run. After each call, the reply says what the run needs next. Ask the user before decide_gate.',
       });
@@ -173,7 +229,7 @@ export async function handleMcp(msg: Request, projectDir: string): Promise<Recor
       const tool = TOOLS.find((t) => t.name === msg.params?.name);
       if (!tool) return error(-32602, `Unknown tool: ${String(msg.params?.name)}`);
       try {
-        const text = await tool.call((msg.params?.arguments as Record<string, unknown>) ?? {}, openProject(projectDir));
+        const text = await tool.call((msg.params?.arguments as Record<string, unknown>) ?? {}, openProject(projectDir), ctx);
         return reply({ content: [{ type: 'text', text }] });
       } catch (e) {
         const text = e instanceof UserError ? e.message : `Internal error: ${(e as Error).stack ?? e}`;
@@ -193,7 +249,7 @@ export function serveMcp(projectDir: string): Promise<void> {
     chain = chain.then(async () => {
       let out: Record<string, unknown> | undefined;
       try {
-        out = await handleMcp(JSON.parse(line) as Request, projectDir);
+        out = await handleMcp(JSON.parse(line) as McpRequest, projectDir);
       } catch (e) {
         out = { jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${(e as Error).message}` } };
       }

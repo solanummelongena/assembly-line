@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { OWN_GROUP, stop, track } from './proc.js';
 import fs from 'node:fs';
 import type { Config, HarnessSpec, Tier, Usage, UsageSpec, Workspace } from './types.js';
 import { cloudKey, invokeCloud } from './cloud.js';
@@ -224,6 +225,8 @@ export interface InvokeRequest {
   timeoutMs: number;
   /** Branch a cloud agent should push its work to. */
   branch?: string;
+  /** Fires when the run is cancelled while this call is in flight. */
+  signal?: AbortSignal;
 }
 
 export interface InvokeResult {
@@ -302,7 +305,8 @@ export const invokeHarness: Invoker = (req) => {
     });
   }
   return new Promise((resolve) => {
-    const child = spawn(bin, argv, { cwd: req.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    const child = spawn(bin, argv, { cwd: req.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: process.env, ...OWN_GROUP });
+    track(child);
     let stdout = '';
     let stderr = '';
     let error: string | undefined;
@@ -310,9 +314,16 @@ export const invokeHarness: Invoker = (req) => {
     const timer = setTimeout(() => {
       timedOut = true;
       error = `stopped after ${Math.round(req.timeoutMs / 60000)} minutes without finishing`;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+      stop(child, 'SIGTERM');
+      setTimeout(() => stop(child), 5000).unref();
     }, req.timeoutMs);
+    const onAbort = () => {
+      error = 'stopped because the run was cancelled';
+      stop(child, 'SIGTERM');
+      setTimeout(() => stop(child), 5000).unref();
+    };
+    if (req.signal?.aborted) onAbort();
+    req.signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
     child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
     child.on('error', (e) => {
@@ -320,6 +331,7 @@ export const invokeHarness: Invoker = (req) => {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      req.signal?.removeEventListener('abort', onAbort);
       const parsed = req.spec.usage ? parseUsage(req.spec.usage, stdout) : undefined;
       if (parsed?.failed && !error) error = parsed.reply.trim().split('\n').slice(-3).join(' ') || 'the harness reported an error';
       resolve({
