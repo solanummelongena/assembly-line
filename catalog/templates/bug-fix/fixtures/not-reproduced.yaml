@@ -1,0 +1,9 @@
+name: a command that does not show the bug stops the run before anyone fixes anything
+request: Refunds over 100 EUR are rejected
+params:
+  repro_command: npm test -- refund
+shell:
+  reproduce: 1
+expect:
+  status: failed
+  failure: the command at "reproduce" exited with code 1

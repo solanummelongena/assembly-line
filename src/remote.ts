@@ -103,6 +103,7 @@ const REMOTE_HELP = `asm remote - the same commands, on a shared server
   asm remote station show [<run>]          asm remote station done [<run>] --output name=file
   asm remote artifact <name> [<run>]       asm remote retry [<run>] [--from <station>] [--force]
   asm remote cancel [<run>]                asm remote stats [--line <name>]
+  asm remote lessons [--line <name>]       why work was sent back
 `;
 
 /** Run one remote command and return what to print. */
@@ -177,6 +178,8 @@ export async function remote(args: string[], flags: RemoteFlags, say: (line: str
       return show(await request(s, 'POST', `${runAt(rest[0])}/retry`, { from: flags.from, force: flags.force === true }));
     case 'cancel':
       return show(await request(s, 'POST', `${runAt(rest[0])}/cancel`, {}));
+    case 'lessons':
+      return show(await request(s, 'GET', `${base}/lessons${flags.line ? `?line=${encodeURIComponent(flags.line)}` : ''}`));
     case 'stats':
       return show(await request(s, 'GET', `${base}/stats${flags.line ? `?line=${encodeURIComponent(flags.line)}` : ''}`));
     default:

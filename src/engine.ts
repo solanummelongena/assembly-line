@@ -222,7 +222,7 @@ function sendBack(run: RunState, st: Station, deps: EngineDeps, text: string, go
   const blamed = gotoId ? run.stations[gotoId]?.target : undefined;
   logEvent(run, {
     type: 'station.rejected', station: st.id, actor: from,
-    data: { failures: ss.failures, goto: gotoId, builder: blamed ? { harness: blamed.harness, model: blamed.model } : undefined },
+    data: { failures: ss.failures, goto: gotoId, builder: blamed ? { harness: blamed.harness, model: blamed.model } : undefined, text: text.length > 4000 ? `${text.slice(0, 4000)}...` : text },
   });
   if (!gotoId) {
     failRun(run, deps, `"${st.id}" did not pass and the line names no station to send the work back to`, st);

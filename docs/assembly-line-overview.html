@@ -131,9 +131,9 @@ footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line);
   <p class="lede">A software factory you can reshape. Work moves down a line of stations that write a spec, build, run checks, get an independent review, and stop for a person where a person should decide. Lines are plain files, shared between teams as templates, and run on whichever agent tool each person already uses.</p>
   <p class="meta">Version 0.1.0 &middot; 12 December 2026</p>
   <div class="tally" aria-label="Requirement status">
-    <div class="built"><b>29</b><span>of 48 requirements built</span></div>
-    <div class="partial"><b>15</b><span>partly built</span></div>
-    <div class="notyet"><b>4</b><span>not started</span></div>
+    <div class="built"><b>32</b><span>of 48 requirements built</span></div>
+    <div class="partial"><b>16</b><span>partly built</span></div>
+    <div class="notyet"><b>0</b><span>not started</span></div>
   </div>
   <nav aria-label="Sections">
     <a href="#how">How a run works</a>
@@ -255,27 +255,31 @@ footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line);
 </figure>
 
 <h2 id="architecture">Architecture</h2>
-<p>There is one core and three thin ways into it. The core never holds state in memory between commands: every command reads the run's files, moves the run as far as it can, and writes them back.</p>
+<p>There is one core and four thin ways into it. Run state lives in files, not in memory: every command reads the run's files, moves the run as far as it can, and writes them back. The shared server is the fourth way in. It puts sign-in, permissions and a background worker in front of the same core, and serves the web page, the remote command line, chat apps and Slack buttons.</p>
 <figure>
-  <div class="fig"><svg viewBox="0 0 1000 590" role="img" aria-label="Three surfaces send commands to one core. The core loads lines from catalogs, routes each station by role using layered settings, keeps run state in files, and hands each station to an agent CLI, the host session, a shell check or a person.">
+  <div class="fig"><svg viewBox="0 0 1000 590" role="img" aria-label="Four ways in send commands to one core. The core loads lines from catalogs, routes each station by role using layered settings, keeps run state in files, and hands each station to an agent CLI, the host session, a shell check or a person.">
 <defs>
 <marker id="aa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
 <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah acc" d="M0 0 L10 5 L0 10 z"/></marker>
 </defs>
 <text class="cap" x="250" y="18">WHERE PEOPLE WORK</text>
-<rect class="b" x="250" y="28" width="140" height="62" rx="6"/>
-<text class="t" x="320.0" y="56" text-anchor="middle">Terminal</text>
-<text class="s" x="320.0" y="74" text-anchor="middle">asm command</text>
-<line class="ln" x1="320" y1="90" x2="320" y2="137" marker-end="url(#aa)"/>
-<rect class="b" x="410" y="28" width="140" height="62" rx="6"/>
-<text class="t" x="480.0" y="56" text-anchor="middle">Agent harness</text>
-<text class="s" x="480.0" y="74" text-anchor="middle">Agent Skill</text>
-<line class="ln" x1="480" y1="90" x2="480" y2="137" marker-end="url(#aa)"/>
-<rect class="b" x="570" y="28" width="140" height="62" rx="6"/>
-<text class="t" x="640.0" y="56" text-anchor="middle">Chat app</text>
-<text class="s" x="640.0" y="74" text-anchor="middle">MCP server</text>
-<line class="ln" x1="640" y1="90" x2="640" y2="137" marker-end="url(#aa)"/>
-<text class="s" x="492" y="118">same commands</text>
+<rect class="b" x="252" y="28" width="108" height="62" rx="6"/>
+<text class="t" x="306.0" y="56" text-anchor="middle">Terminal</text>
+<text class="s" x="306.0" y="74" text-anchor="middle">asm command</text>
+<line class="ln" x1="306" y1="90" x2="306" y2="137" marker-end="url(#aa)"/>
+<rect class="b" x="368" y="28" width="108" height="62" rx="6"/>
+<text class="t" x="422.0" y="56" text-anchor="middle">Agent harness</text>
+<text class="s" x="422.0" y="74" text-anchor="middle">Agent Skill</text>
+<line class="ln" x1="422" y1="90" x2="422" y2="137" marker-end="url(#aa)"/>
+<rect class="b" x="484" y="28" width="108" height="62" rx="6"/>
+<text class="t" x="538.0" y="56" text-anchor="middle">Chat app</text>
+<text class="s" x="538.0" y="74" text-anchor="middle">MCP</text>
+<line class="ln" x1="538" y1="90" x2="538" y2="137" marker-end="url(#aa)"/>
+<rect class="b" x="600" y="28" width="108" height="62" rx="6"/>
+<text class="t" x="654.0" y="56" text-anchor="middle">Browser, Slack</text>
+<text class="s" x="654.0" y="74" text-anchor="middle">shared server</text>
+<line class="ln" x1="654" y1="90" x2="654" y2="137" marker-end="url(#aa)"/>
+<text class="s" x="722" y="118">same commands</text>
 <rect class="core" x="250" y="140" width="460" height="282" rx="8"/>
 <text class="cap" x="266" y="162">ASSEMBLY-LINE CORE</text>
 <rect class="b" x="270" y="174" width="420" height="66" rx="6"/>
@@ -316,9 +320,9 @@ footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line);
 <line class="ln" x1="155" y1="452" x2="845" y2="452"/>
 <line class="ln" x1="155" y1="452" x2="155" y2="491" marker-end="url(#aa)"/>
 <rect class="b" x="50" y="494" width="210" height="78" rx="6"/>
-<text class="t" x="155.0" y="523" text-anchor="middle">Agent CLIs, headless</text>
-<text class="s" x="155.0" y="540" text-anchor="middle">Claude Code, Codex, Cursor,</text>
-<text class="s" x="155.0" y="555" text-anchor="middle">Gemini, pi, OpenCode, yours</text>
+<text class="t" x="155.0" y="523" text-anchor="middle">Agents asm launches</text>
+<text class="s" x="155.0" y="540" text-anchor="middle">command-line tools, headless,</text>
+<text class="s" x="155.0" y="555" text-anchor="middle">and cloud agents by API</text>
 <line class="ln" x1="385" y1="452" x2="385" y2="491" marker-end="url(#aa)"/>
 <rect class="b" x="280" y="494" width="210" height="78" rx="6"/>
 <text class="t" x="385.0" y="523" text-anchor="middle">The host session</text>
@@ -336,7 +340,7 @@ footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line);
 <text class="s" x="845.0" y="555" text-anchor="middle">at gates</text>
 <text class="s" x="492" y="442">work packet out, result back</text>
 </svg></div>
-  <figcaption>Three surfaces send the same commands to one core. The engine asks the line loader what to do next and the router who should do it, then hands that station a work packet and records the result in the run's files.</figcaption>
+  <figcaption>Every way in sends the same commands to one core. The engine asks the line loader what to do next and the router who should do it, then hands that station a work packet and records the result in the run's files.</figcaption>
 </figure>
 <div class="tablewrap">
 <table>
@@ -354,7 +358,13 @@ footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line);
     <tr><td>Settings</td><td>src/config.ts</td><td>Merges the layers of settings and applies enforced policy on top.</td></tr>
     <tr><td>Run store</td><td>src/store.ts</td><td>Reads and writes run folders and the audit trail.</td></tr>
     <tr><td>Line tests</td><td>src/fixture.ts</td><td>Runs a line against fixtures: scripted stations, no models, in a throwaway folder.</td></tr>
-    <tr><td>Stats</td><td>src/stats.ts</td><td>Summarises the run history per line and per harness and model.</td></tr>
+    <tr><td>Stats and lessons</td><td>src/stats.ts, src/lessons.ts</td><td>Summarise the run history per line and per harness and model, with cost; list every reason work was sent back.</td></tr>
+    <tr><td>Cloud agents</td><td>src/cloud.ts</td><td>Starts a job with a hosted agent over HTTP, waits for it, and brings back its reply and branch.</td></tr>
+    <tr><td>Shared server</td><td>src/server/index.ts</td><td><code>asm serve</code>: the JSON API, background work on runs, MCP over HTTP, triggers and the Slack endpoint.</td></tr>
+    <tr><td>Sign-in and permissions</td><td>src/server/auth.ts</td><td>API tokens, the single sign-on header, roles, per-line group rules.</td></tr>
+    <tr><td>Web page</td><td>web/</td><td>Run board, run page with Approve and Send back, start form, stats. Plain HTML and JavaScript.</td></tr>
+    <tr><td>Remote client</td><td>src/remote.ts</td><td><code>asm login</code> and <code>asm remote</code>: the run commands against a server.</td></tr>
+    <tr><td>Connectors</td><td>src/connect.ts</td><td>Slack messages and buttons; GitHub, Jira and Linear tickets in and comments back.</td></tr>
   </tbody>
 </table>
 </div>
@@ -369,7 +379,9 @@ footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line);
     packets/           the exact instructions each station was given
 ~/.assembly-line/
   config.yaml          your personal settings
-  catalogs/            git catalogs fetched to this machine</pre>
+  catalogs/            git catalogs fetched to this machine
+  server.yaml          on a server: projects, people, roles, rules (token hashes only)
+  remote.yaml          on your machine: the server you signed in to</pre>
 
 <h2 id="templates">Templates and policy</h2>
 <p>An org keeps its lines in a catalog and everyone adds that catalog once. From there a person can run a template as it is, extend it and stay linked to updates, or fork it into a private copy.</p>
@@ -450,17 +462,17 @@ patch:
 <h2 id="requirements">Requirements</h2>
 <p>The 48 requirements agreed for the project, with where each stands in version 0.1.0. A note says what exists today when the answer is not simply yes.</p>
 <section class="group"><h3>End-to-end flow</h3><ol class="reqs">
-<li class="req"><span class="num">01</span><div class="body"><p class="what"><strong>Intake.</strong> Turn a plain-language request into a spec with acceptance criteria, asking clarifying questions only when needed.</p><p class="note">Every starter line opens with a station that writes checkable criteria and stops for approval. Questions are recorded as stated assumptions; there is no back-and-forth interview yet.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">01</span><div class="body"><p class="what"><strong>Intake.</strong> Turn a plain-language request into a spec with acceptance criteria, asking clarifying questions only when needed.</p><p class="note">Every starter line opens with a station that writes checkable criteria and stops for approval. The request can also be taken from a GitHub, Jira or Linear ticket. Questions are recorded as stated assumptions; there is no back-and-forth interview yet.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">02</span><div class="body"><p class="what"><strong>Full run.</strong> Go from plan through build, verify, review and deliver without the user driving each step.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">03</span><div class="body"><p class="what"><strong>Adjustable autonomy.</strong> Let the user choose between stopping at every gate and running straight through.</p><p class="note">--auto skips ordinary gates. Gates marked required-approval always stop.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">04</span><div class="body"><p class="what"><strong>Verification as a station.</strong> Run tests and checks, record the evidence, and treat done as acceptance criteria demonstrably met.</p><p class="note">Shell stations pass or fail on exit code; their output is kept as an artifact.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">05</span><div class="body"><p class="what"><strong>Delivery where work lives.</strong> End in a pull request, document, ticket, deploy or report, not chat output.</p><p class="note">Runs end in files, and the software-feature-pr template commits, pushes and opens a pull request after a required sign-off. That path was checked against a local git remote with a stand-in for the GitHub CLI, not against GitHub. Tickets and deploys are stations you add.</p></div><span class="pill partial">Partly built</span></li>
-<li class="req"><span class="num">06</span><div class="body"><p class="what"><strong>Durable runs.</strong> Pause, resume, retry a single station, and survive a crash or a closed session.</p><p class="note">State is files on disk. After a crash mid-station, asm retry --force picks the run back up; a station split into steps resumes at the step that stopped.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">05</span><div class="body"><p class="what"><strong>Delivery where work lives.</strong> End in a pull request, document, ticket, deploy or report, not chat output.</p><p class="note">Runs end in files. The software-feature-pr template commits, pushes and opens a pull request after a required sign-off, and a run started from a ticket comments on it at gates and at the end. Both were checked against local stand-ins, not against GitHub, Jira or Linear. Deploys are stations you add.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">06</span><div class="body"><p class="what"><strong>Durable runs.</strong> Pause, resume, retry a single station, and survive a crash or a closed session.</p><p class="note">State is files on disk. After a crash mid-station, asm retry --force picks the run back up; a station split into steps resumes at the step that stopped. The shared server shows a run it was cut off from as interrupted, with a Resume button.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">07</span><div class="body"><p class="what"><strong>Human gates.</strong> Allow approvals, questions and edits at any station.</p></div><span class="pill built">Built</span></li>
 </ol></section>
 <section class="group"><h3>Surfaces</h3><ol class="reqs">
-<li class="req"><span class="num">08</span><div class="body"><p class="what"><strong>One engine, three surfaces.</strong> A terminal command, a harness plugin and a connector for chat apps, all on the same engine.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">09</span><div class="body"><p class="what"><strong>Shared run state.</strong> Start a run in one surface and continue or check it in another.</p><p class="note">Works across surfaces on one machine or checkout. Across machines needs the server.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">08</span><div class="body"><p class="what"><strong>One engine, several surfaces.</strong> A terminal command, a harness plugin and a connector for chat apps, all on the same engine.</p><p class="note">Terminal, harness skill and MCP for chat apps. The shared server adds a web page, the same MCP tools over HTTP, and Slack buttons.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">09</span><div class="body"><p class="what"><strong>Shared run state.</strong> Start a run in one surface and continue or check it in another.</p><p class="note">On one machine, any surface can pick up a run another started. Across machines it goes through the shared server: the web page, asm remote and chat apps all see the same runs.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">10</span><div class="body"><p class="what"><strong>Headless mode.</strong> Non-interactive runs with JSON output and exit codes, for CI and scripts.</p></div><span class="pill built">Built</span></li>
 </ol></section>
 <section class="group"><h3>Composable and modifiable</h3><ol class="reqs">
@@ -474,59 +486,62 @@ patch:
 <section class="group"><h3>All orgs, all roles</h3><ol class="reqs">
 <li class="req"><span class="num">17</span><div class="body"><p class="what"><strong>Non-code deliverables.</strong> Product specs, analyses, docs, support replies and runbooks, each with its own notion of verified.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">18</span><div class="body"><p class="what"><strong>Role starter lines.</strong> Working templates for engineering, product, design, data, docs, support and operations.</p><p class="note">Software feature (with and without a pull request), docs update, design spec, product brief, data analysis, operations runbook and support reply. Each new one ships with fixtures.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">19</span><div class="body"><p class="what"><strong>No terminal required.</strong> A non-technical user can run a line from a chat app without knowing git.</p><p class="note">The MCP server passes protocol-level tests but has not been tried in a real chat app, and asm must be installed on that machine.</p></div><span class="pill partial">Partly built</span></li>
-<li class="req"><span class="num">20</span><div class="body"><p class="what"><strong>Identity and permissions.</strong> Single sign-on plus roles for who can run, edit and approve each line.</p><p class="note">Today access is whatever the catalog&#x27;s git repo allows. The audit trail records the git email of whoever acted.</p></div><span class="pill notyet">Not started</span></li>
-<li class="req"><span class="num">21</span><div class="body"><p class="what"><strong>Org isolation and handoffs.</strong> Secrets, data and connectors scoped per org; a work order can pass from one org&#x27;s line to another&#x27;s.</p><p class="note">Each org can have its own catalog and policy. Scoped secrets and handoffs between lines do not exist.</p></div><span class="pill notyet">Not started</span></li>
-<li class="req"><span class="num">22</span><div class="body"><p class="what"><strong>Connectors.</strong> Code hosts, ticket trackers, chat, documents and data warehouses.</p><p class="note">A station can call any command-line tool that is installed. Nothing is built in.</p></div><span class="pill notyet">Not started</span></li>
+<li class="req"><span class="num">19</span><div class="body"><p class="what"><strong>No terminal required.</strong> A non-technical user can run a line from a chat app without knowing git.</p><p class="note">The web page needs no terminal: pick a line, fill in a form, approve or send back. Chat apps connect to the server over MCP with a token in a header, which was tried with Claude Code as the client. Chat apps that only accept OAuth sign-in for connectors cannot connect yet.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">20</span><div class="body"><p class="what"><strong>Identity and permissions.</strong> Single sign-on plus roles for who can run, edit and approve each line.</p><p class="note">The shared server knows who each person is (an API token, or a header set by your single sign-on proxy) and has four roles plus per-line group rules for who can see, start and approve. It can also keep a required sign-off away from whoever started the run. The sign-on header was tested with simulated requests, not behind a real proxy; there is no built-in OIDC or SAML; and who can edit a line is still whoever can push to its git repo.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">21</span><div class="body"><p class="what"><strong>Org isolation and handoffs.</strong> Secrets, data and connectors scoped per org; a work order can pass from one org&#x27;s line to another&#x27;s.</p><p class="note">Each org can have its own catalog and policy, and server rules keep a group&#x27;s lines, runs and stats invisible to others. Secrets belong to the server process, not to an org, and a work order cannot pass from one org&#x27;s line to another&#x27;s.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">22</span><div class="body"><p class="what"><strong>Connectors.</strong> Code hosts, ticket trackers, chat, documents and data warehouses.</p><p class="note">Slack (messages, and Approve and Send back buttons), GitHub Issues, Jira and Linear (start a run from a ticket, comment back). All four were written from the services&#x27; API references and tested against local stand-ins, not the live services. No connectors for documents or data warehouses.</p></div><span class="pill partial">Partly built</span></li>
 </ol></section>
 <section class="group"><h3>Trust and operations</h3><ol class="reqs">
 <li class="req"><span class="num">23</span><div class="body"><p class="what"><strong>Sandboxed execution.</strong> Least-privilege credentials, with secrets kept out of prompts and logs.</p><p class="note">Each harness is launched in its own read-only or write mode. assembly-line adds no sandbox of its own, and shell stations run unsandboxed.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">24</span><div class="body"><p class="what"><strong>Audit trail.</strong> Who or what did each action, approval and tool call, and when.</p><p class="note">One event per line in events.jsonl, plus the exact instructions each station was given.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">25</span><div class="body"><p class="what"><strong>Observability.</strong> Live status, logs, failure reasons, and cost and time per run and station.</p><p class="note">Status, log, failure reasons, durations and a stats report are there. Cost is not.</p></div><span class="pill partial">Partly built</span></li>
-<li class="req"><span class="num">26</span><div class="body"><p class="what"><strong>Budgets.</strong> Cost and time caps per run, plus org quotas.</p><p class="note">Attempt limits and per-station time limits exist. Cost caps and quotas do not.</p></div><span class="pill partial">Partly built</span></li>
-<li class="req"><span class="num">27</span><div class="body"><p class="what"><strong>Locked policies.</strong> Admins can pin stations that teams cannot remove, and require approval for irreversible actions.</p><p class="note">Locked stations and enforced settings work, but on the machine that runs asm, so they can be bypassed locally. Real enforcement needs the server or CI.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">25</span><div class="body"><p class="what"><strong>Observability.</strong> Live status, logs, failure reasons, and cost and time per run and station.</p><p class="note">Status, log, failure reasons and durations, a stats report, and a run board on the shared server. Cost and tokens are recorded per call, station and run where the harness reports them, which today means Claude Code.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">26</span><div class="body"><p class="what"><strong>Budgets.</strong> Cost and time caps per run, plus org quotas.</p><p class="note">A run can have a cost cap and a project a daily cost cap; stations have attempt and time limits. The caps only count what harnesses report, and there are no quotas per org or person.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">27</span><div class="body"><p class="what"><strong>Locked policies.</strong> Admins can pin stations that teams cannot remove, and require approval for irreversible actions.</p><p class="note">Locked stations and enforced settings apply wherever asm runs. For runs that go through the shared server they cannot be bypassed, and required sign-offs need the approver role. A run someone starts with asm on their own machine is governed only by that machine.</p></div><span class="pill built">Built</span></li>
 </ol></section>
 <section class="group"><h3>Getting started</h3><ol class="reqs">
 <li class="req"><span class="num">28</span><div class="body"><p class="what"><strong>Local first.</strong> One install and an init command that scaffolds a working setup on a laptop with no server.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">29</span><div class="body"><p class="what"><strong>Dry run.</strong> Preview what a line will do, and test a line against fixtures before using it for real.</p><p class="note">asm line show previews a line, --harness mock rehearses a run, and asm line test runs a line against fixtures with scripted stations and no models.</p></div><span class="pill built">Built</span></li>
 </ol></section>
 <section class="group"><h3>Any harness</h3><ol class="reqs">
-<li class="req"><span class="num">30</span><div class="body"><p class="what"><strong>Two-way adapters.</strong> Each harness works as a front door (the user steers runs from inside it) and as a worker (the engine launches it headless).</p><p class="note">Six harnesses as workers, eight as front doors. See the checks section for which were tried for real.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">30</span><div class="body"><p class="what"><strong>Two-way adapters.</strong> Each harness works as a front door (the user steers runs from inside it) and as a worker (the engine launches it headless).</p><p class="note">Six command-line harnesses and one cloud agent as workers, eight harnesses as front doors. See the checks section for which were tried for real.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">31</span><div class="body"><p class="what"><strong>Shell-and-files baseline.</strong> One command plus plain files is the universal interface, since every harness can run a command and read Markdown.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">32</span><div class="body"><p class="what"><strong>Open standards first.</strong> Agent Skills, AGENTS.md and MCP before per-harness glue; the Agent Client Protocol where supported.</p><p class="note">Agent Skills, AGENTS.md and MCP are used. The Agent Client Protocol is not.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">33</span><div class="body"><p class="what"><strong>One definition, generated packaging.</strong> An install command writes each harness&#x27;s files and paths from a single source.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">34</span><div class="body"><p class="what"><strong>Capability manifest.</strong> Each adapter declares what its harness supports, and lines degrade gracefully when something is missing.</p><p class="note">Adapters are declarative and cover read and write modes. They do not yet declare hooks, sub-agents or cloud support.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">34</span><div class="body"><p class="what"><strong>Capability manifest.</strong> Each adapter declares what its harness supports, and lines degrade gracefully when something is missing.</p><p class="note">Adapters are declarative and cover read and write modes, usage reporting and cloud jobs. They do not yet declare hooks or sub-agents.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">35</span><div class="body"><p class="what"><strong>Single-harness completeness.</strong> A user with one harness and one subscription gets the whole line; more models are additive.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">36</span><div class="body"><p class="what"><strong>Cloud agents as workers.</strong> Dispatch a station to a hosted agent over its API and collect the branch or pull request.</p></div><span class="pill notyet">Not started</span></li>
+<li class="req"><span class="num">36</span><div class="body"><p class="what"><strong>Cloud agents as workers.</strong> Dispatch a station to a hosted agent over its API and collect the branch or pull request.</p><p class="note">Cursor Cloud is built in: asm starts a job over its API with the repository and a branch name, waits, takes the reply as the station&#x27;s output and checks out the branch the agent pushed. Other hosted agents can be described in config. Tested against a local stand-in for the API, never run against the live service.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">37</span><div class="body"><p class="what"><strong>Harness-neutral handoff.</strong> Spec, plan and evidence live in files and the engine&#x27;s store, never inside one harness&#x27;s session.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">38</span><div class="body"><p class="what"><strong>Adapter conformance tests.</strong> Adapters are versioned separately and tested against a shared suite.</p><p class="note">Each built-in adapter&#x27;s command line is unit-tested. There is no live suite that runs every harness.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">38</span><div class="body"><p class="what"><strong>Adapter conformance tests.</strong> Adapters are versioned separately and tested against a shared suite.</p><p class="note">Each built-in adapter&#x27;s command line is unit-tested, and the cloud adapter runs against a stand-in service. There is no live suite that runs every harness.</p></div><span class="pill partial">Partly built</span></li>
 </ol></section>
 <section class="group"><h3>Many models</h3><ol class="reqs">
 <li class="req"><span class="num">39</span><div class="body"><p class="what"><strong>Roles, not model names.</strong> Stations ask for a role such as planner, implementer or reviewer; a routing policy maps roles to a model and harness.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">40</span><div class="body"><p class="what"><strong>Layered routing policy.</strong> Company, org, team and user can each set or lock the mapping.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">41</span><div class="body"><p class="what"><strong>Router.</strong> Choose by task type, difficulty, cost, speed and availability, with fallbacks and escalation.</p><p class="note">Routing is by role, with capability tiers, fallbacks, failover when a harness errors, and escalation after failed attempts. It does not weigh cost, speed or difficulty.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">41</span><div class="body"><p class="what"><strong>Router.</strong> Choose by task type, difficulty, cost, speed and availability, with fallbacks and escalation.</p><p class="note">Routing is by role, with capability tiers, fallbacks, failover when a harness errors, and escalation after failed attempts. Budgets can stop a run, but the router does not weigh cost, speed or difficulty when choosing.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">42</span><div class="body"><p class="what"><strong>Planner and worker split.</strong> The strong model decomposes work and labels each task&#x27;s difficulty; the router sends mechanical tasks to cheaper models.</p><p class="note">The plan ends with a step list that labels each step; the build station is dispatched once per step and each step goes to the model its role calls for. Steps run one after another, not in parallel.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">43</span><div class="body"><p class="what"><strong>Independent review.</strong> The builder never signs off its own work; a gate can require a different model family or several reviewers.</p><p class="note">Fresh-context and different-family review, and several reviewers at once with an all, majority or any rule.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">44</span><div class="body"><p class="what"><strong>Checks decide, models advise.</strong> Tests, linters and type checks are the hard gate; model review sits on top.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">45</span><div class="body"><p class="what"><strong>Provider access.</strong> Subscriptions, API keys and gateways, with per-org provider allowlists and data rules.</p><p class="note">Each harness uses the login it already has. Policy can allowlist harnesses. Gateways and data rules are not built.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">46</span><div class="body"><p class="what"><strong>Rate-limit handling.</strong> Wait out or fail over when a subscription limit is hit.</p><p class="note">A rate-limited harness is skipped for the next candidate, and the run can wait and try again when every candidate is limited. Limits are recognised from the harness&#x27;s error text, and this was tested with simulated errors, not a real limit.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">47</span><div class="body"><p class="what"><strong>Per-model telemetry.</strong> Cost, time and pass rate per model per station, to tune the routing.</p><p class="note">asm stats reports calls, failures, rate limits, time, how often work was sent back and how reviews split, per harness and model. It is per model, not per station, and has no cost.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">47</span><div class="body"><p class="what"><strong>Per-model telemetry.</strong> Cost, time and pass rate per model per station, to tune the routing.</p><p class="note">asm stats reports calls, failures, rate limits, time, cost and tokens, how often work was sent back and how reviews split, per harness and model. asm lessons lists why work was sent back. Both are per model, not per model per station.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">48</span><div class="body"><p class="what"><strong>Prompt overrides.</strong> Station instructions are neutral Markdown, with optional per-model variants.</p><p class="note">A station can carry different wording per model name, harness or model family.</p></div><span class="pill built">Built</span></li>
 </ol></section>
 
 <h2 id="later">Nice to have</h2>
-<p>None of these is started.</p>
+<p>Four ideas from this list are now partly built, and are no longer listed below:</p>
+<ul>
+  <li><strong>Triggers:</strong> another system can start one fixed line by calling the server with that trigger's own secret. There are no schedules; a scheduler has to make the call.</li>
+  <li><strong>Chat approvals:</strong> Approve and Send back buttons in Slack. Not Teams, and not checked against the live Slack service.</li>
+  <li><strong>Learning loop:</strong> <code>asm lessons</code> lists every reason work was sent back, and the <code>lesson-to-check</code> template turns a repeated one into a lint rule, test or script. Nothing proposes changes to a line by itself.</li>
+  <li><strong>Work-order board:</strong> the server's run board groups runs by what they need. It has no priorities or limits on work in progress.</li>
+</ul>
+<p>None of the following is started.</p>
 <ul class="later">
 <li><strong>Parallel stations:</strong> fan work out to several agents and merge the results</li>
-<li><strong>Triggers:</strong> scheduled runs and runs started by an event, such as a new ticket</li>
-<li><strong>Work-order board:</strong> a queue across runs with priorities and limits on work in progress</li>
 <li><strong>Line evals:</strong> replay past work orders against a changed line to catch regressions</li>
-<li><strong>Learning loop:</strong> a retro after each run that proposes improvements to the line</li>
 <li><strong>Replay and fork:</strong> rerun from any station with a different input or line version</li>
 <li><strong>Visual editor:</strong> a graph view for building and editing lines</li>
 <li><strong>Line generator:</strong> describe your process in words and get a draft line</li>
 <li><strong>Analytics:</strong> lead time, rework rate and cost per deliverable, by team and line</li>
-<li><strong>Chat and mobile approvals:</strong> approve gates from Slack, Teams or a phone</li>
 <li><strong>Artifact previews:</strong> rendered documents, screenshots and preview links</li>
 <li><strong>Self-tuning routing:</strong> adjust the role mapping from telemetry</li>
 <li><strong>Model bake-off:</strong> replay a recorded run on a different model and compare</li>
@@ -541,14 +556,29 @@ patch:
 </ul>
 
 <h2 id="checked">What has been checked</h2>
+<h3>Tried for real</h3>
 <ul>
-  <li>The automated test suite of 48 tests passes. It covers line loading, the engine, routing, failover, reviewer quorum, step dispatch, hooks, fixtures, stats, template sharing, policy, the command line and the chat connector's protocol.</li>
-  <li>Three real runs with Claude Code as the worker completed: one read-only, one that wrote a file and passed a shell check, and one that split a plan into two steps and was judged by two reviewers.</li>
+  <li>The automated test suite of 74 tests passes. Besides the engine, lines, routing and templates it now covers the server's sign-in, roles and rules, cancelling work in flight, resuming after a restart, MCP over HTTP, the remote command line, triggers, cost parsing and budgets, cloud agents and the connectors.</li>
+  <li>Five real runs with Claude Code as the worker completed, the latest on the new bug-fix template: it showed the bug failing, fixed it, showed the same command passing, and an independent reviewer sent the first fix write-up back once.</li>
+  <li>A real Claude Code session drove a run through the installed skill, and another through the chat connector, both stopping at the sign-off without deciding it.</li>
+  <li>A real Claude Code session connected to the shared server over MCP with a token, started a run there, and reported the gate instead of deciding it.</li>
+  <li>The web page was driven in a headless browser, in light and dark mode and at phone width: sign in, start a run from the form, send back, approve, cancel a command in flight, resume after the server was stopped mid-run, and a viewer being refused.</li>
+  <li>Cost and token counts were read from real Claude Code calls and added up on the run.</li>
+</ul>
+<h3>Tested against stand-ins only</h3>
+<ul>
+  <li>Cursor Cloud, Slack, GitHub Issues, Jira and Linear: each was written from the service's API reference and run against a local server that imitates it. None has been run against the live service.</li>
   <li>The pull request template was run against a local git remote with a stand-in for the GitHub CLI. It has not opened a pull request on GitHub.</li>
+  <li>Single sign-on was tested by sending the header directly, not behind a real proxy.</li>
   <li>Failover and rate-limit waiting were tested with simulated harness errors, not a real provider limit.</li>
-  <li>The Gemini CLI, pi and OpenCode adapters were compared with each tool's help output, not run.</li>
-  <li>The Codex and Cursor adapters are unverified. Their flags can be corrected in config without changing code.</li>
-  <li>The in-harness skill and the chat connector have not been tried inside a live harness session or chat app.</li>
+  <li>The budget stop was tested with simulated costs.</li>
+</ul>
+<h3>Not checked</h3>
+<ul>
+  <li>The Codex adapter's flags were compared with <code>codex exec --help</code> (version 0.177.3) but it was not run, for lack of an account. Gemini CLI, pi and OpenCode likewise.</li>
+  <li>The Cursor command-line adapter is unverified. Flags can be corrected in config without changing code.</li>
+  <li>No consumer chat app (as opposed to Claude Code acting as the MCP client) has been connected.</li>
+  <li>The server has not been run under load or with many people at once.</li>
 </ul>
 
 <footer>assembly-line 0.1.0. Generated from the project's requirement list and source on 12 December 2026.</footer>

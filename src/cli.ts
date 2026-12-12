@@ -13,6 +13,7 @@ import { advance, cancel, completeHostStation, currentStation, decide, retry, st
 import { testLines } from './fixture.js';
 import { findBinary, harnessSpecs, isAllowed, isReady } from './harness.js';
 import { installFrontDoor, installTargets } from './install.js';
+import { collectLessons, describeLessons } from './lessons.js';
 import { instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
 import { serveMcp } from './mcp.js';
 import { login, remote } from './remote.js';
@@ -64,6 +65,8 @@ Runs
                                       pick up a failed or cancelled run (--force: one stuck as running)
   asm cancel [<run>]
   asm stats [--line <name>]           how runs ended, and time and pass rate per model
+  asm lessons [--line <name>] [--by person|reviewer|check]
+                                      every reason work was sent back, to turn repeats into checks
 
 Shared server (web page, permissions, chat apps on the web)
   asm server init [<name>=<dir> ...] [--auth tokens|header|none] [--url <public address>]
@@ -625,6 +628,11 @@ async function main(): Promise<void> {
     case 'stats': {
       const stats = collectStats(project, { line: flags.line });
       return print(flags.json ? JSON.stringify(stats, null, 2) : describeStats(stats));
+    }
+    case 'lessons': {
+      if (flags.by && flags.by !== 'person' && flags.by !== 'reviewer' && flags.by !== 'check') throw new UserError('--by must be person, reviewer or check');
+      const lessons = collectLessons(project, { line: flags.line, by: flags.by as 'person' | 'reviewer' | 'check' | undefined });
+      return print(flags.json ? JSON.stringify(lessons, null, 2) : describeLessons(lessons));
     }
     default:
       throw new UserError(`Unknown command "${cmd}". See "asm --help".`);

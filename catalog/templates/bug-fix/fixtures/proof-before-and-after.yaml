@@ -1,0 +1,10 @@
+name: the bug is shown failing, fixed on the second try, and shown passing
+request: Refunds over 100 EUR are rejected
+params:
+  repro_command: npm test -- refund
+shell:
+  verify: [1, 0]
+expect:
+  status: done
+  visits: { reproduce: 1, diagnose: 1, fix: 2, verify: 2, check: 1, review.check: 1 }
+  artifacts: [reproduce.log, diagnosis.md, fix.md, verify.log, review.md]

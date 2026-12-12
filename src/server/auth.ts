@@ -41,6 +41,11 @@ export interface ServerConfig {
   rules: Rule[];
   /** A required sign-off cannot be given by the person who started the run. */
   separate_approver: boolean;
+  /**
+   * Ways for other systems to start a run: each starts one fixed line in one project, and
+   * is called at POST /trigger/<name> with its own secret (named by environment variable).
+   */
+  triggers?: { name: string; project: string; line: string; secret_env: string; request?: string; params?: Record<string, string> }[];
   /** Approvals from Slack: the app's signing secret (by environment variable) and who each Slack user is here. */
   slack?: { signing_secret_env: string; users: Record<string, string> };
 }
@@ -86,6 +91,10 @@ export function loadServerConfig(file = serverConfigFile()): ServerConfig {
     if (u?.role && !(u.role in RANK)) throw new UserError(`${file}: user ${user} has unknown role "${u.role}" (viewer, runner, approver or admin)`);
   }
   if (cfg.default_role !== 'none' && !(cfg.default_role in RANK)) throw new UserError(`${file}: default_role must be viewer, runner, approver, admin or none`);
+  for (const t of cfg.triggers ?? []) {
+    if (!isObject(t) || !t.name || !t.line || !t.secret_env) throw new UserError(`${file}: each trigger needs a name, a project, a line and a secret_env`);
+    if (!cfg.projects.some((p) => p.name === t.project)) throw new UserError(`${file}: trigger "${t.name}" names project "${t.project}", which is not listed under projects`);
+  }
   cfg.auth.header = cfg.auth.header.toLowerCase();
   cfg.auth.groups_header = cfg.auth.groups_header.toLowerCase();
   return cfg;

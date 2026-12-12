@@ -1,0 +1,6 @@
+name: a repeated correction becomes a check
+request: "3 times at review: handlers must not import from the database layer directly"
+expect:
+  status: done
+  visits: { propose: 1, build: 1, verify: 1, review.check: 1 }
+  artifacts: [proposal.md, check-notes.md, review.md]

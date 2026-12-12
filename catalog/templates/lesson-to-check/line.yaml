@@ -1,0 +1,56 @@
+name: lesson-to-check
+version: "1.0.0"
+description: Turn a correction people keep giving into a check a machine runs, so nobody has to say it again. Feed it the output of "asm lessons".
+audience: [engineering, platform]
+params:
+  check_command:
+    description: The command that runs this project's checks (linter, tests). The new check must be part of what it runs.
+    default: "true"
+stations:
+  - id: propose
+    name: Choose the check
+    role: planner
+    workspace: read
+    outputs: [proposal.md]
+    gate: approval
+    instructions: |
+      People and reviewers keep sending work back for the same reason. Turn that reason into a
+      check that fails on its own, instead of more words in an instructions file.
+
+      The corrections: {{request}}
+
+      Read how this project already checks itself (linter rules, tests, CI, import boundaries).
+      Prefer, in this order: an existing linter rule switched on; a custom lint rule or import
+      boundary; a test; a small script. A sentence added to an agent instructions file is the
+      last resort, and only for what no check can express.
+
+      Write `proposal.md`: the correction in one sentence; the check, exactly (rule name and
+      options, or what the test or script asserts); an example it must flag and one it must not;
+      how many places in the project fail it today and what to do about them; and what the check
+      cannot catch.
+  - id: build
+    name: Add the check
+    role: implementer
+    workspace: write
+    inputs: [proposal.md]
+    outputs: [check-notes.md]
+    instructions: |
+      Add the check from `proposal.md`, wired into `{{params.check_command}}`.
+
+      Show it works both ways: it flags the bad example and passes the good one. Fix or
+      explicitly list the places that fail today, as the proposal says. Do not change behaviour
+      beyond that.
+
+      Write `check-notes.md`: what you added and where, the command that runs it, its output
+      on the bad example and on the good one, and the existing failures you fixed or listed.
+  - id: verify
+    name: Run the checks
+    run: "{{params.check_command}}"
+    on_fail: { goto: build, max_attempts: 3 }
+  - id: review
+    line: independent-review
+    with:
+      criteria: proposal.md
+      work: check-notes.md
+      subject: the new check in the working tree (see `git diff`); try it on an example it should flag and one it should not
+    on_fail: { goto: build, max_attempts: 3 }

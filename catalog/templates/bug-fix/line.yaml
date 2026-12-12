@@ -1,0 +1,78 @@
+name: bug-fix
+version: "1.0.0"
+description: Fix a bug with proof. The failing command is run before the fix and again after, and both outputs go to the reviewer and to whoever signs off.
+audience: [engineering]
+params:
+  repro_command:
+    description: A command that fails while the bug exists and passes once it is fixed (a test, a script, a curl with a check). Write one first if there is none.
+    required: true
+  check_command:
+    description: The project's usual checks, run after the fix so it breaks nothing else.
+    default: "true"
+stations:
+  - id: reproduce
+    name: Show the bug before touching anything
+    # Passing here means the command does not show the bug, so the run stops:
+    # a fix that was never seen to fail proves nothing.
+    run: |
+      if {{params.repro_command}}; then
+        echo "The command passed before any fix, so it does not show the bug. Give a repro_command that fails."
+        exit 1
+      fi
+      echo "Reproduced: the command fails before the fix."
+  - id: diagnose
+    name: Find the cause
+    role: planner
+    workspace: read
+    inputs: [reproduce.log]
+    outputs: [diagnosis.md]
+    instructions: |
+      Find why this fails: {{request}}
+
+      `reproduce.log` is the output of `{{params.repro_command}}` failing just now. Start from
+      it. Read the code on the failing path; run the command again or add temporary logging
+      if it helps, but leave the working tree as you found it.
+
+      Write `diagnosis.md`: the cause, with the file and line and how you confirmed it (not a
+      guess from reading); the smallest change that removes the cause rather than the
+      symptom; what else calls the same code and could be affected; and a numbered list of
+      what must be true when the fix is done, starting with "`{{params.repro_command}}` passes".
+  - id: fix
+    name: Fix it
+    role: implementer
+    workspace: write
+    inputs: [diagnosis.md, reproduce.log]
+    outputs: [fix.md]
+    instructions: |
+      Make the change `diagnosis.md` describes. Change as little as possible, and do not
+      weaken, skip or delete a test to make it pass.
+
+      Run `{{params.repro_command}}` until it passes, then `{{params.check_command}}`.
+      If the diagnosis turns out to be wrong, say so in `fix.md` instead of forcing it.
+
+      Write `fix.md`: what you changed and why it removes the cause, the commands you ran
+      with their results, and anything you noticed nearby that you left alone.
+  - id: verify
+    name: Show the same command passing
+    run: "{{params.repro_command}}"
+    on_fail: { goto: fix, max_attempts: 3 }
+  - id: check
+    name: Run the usual checks
+    run: "{{params.check_command}}"
+    on_fail: { goto: fix, max_attempts: 3 }
+  - id: review
+    line: independent-review
+    with:
+      criteria: diagnosis.md
+      work: fix.md
+      subject: the fix in the working tree (see `git diff`), with `reproduce.log` (the command failing before) and `verify.log` (the same command passing after) in the artifacts folder as evidence
+    on_fail: { goto: fix, max_attempts: 3 }
+  - id: sign-off
+    name: Sign off on the evidence
+    kind: human
+    inputs: [reproduce.log, verify.log, fix.md, review.md]
+    instructions: |
+      Read the evidence, not the diff first: reproduce.log shows the command failing before
+      the fix, verify.log shows the same command passing after, review.md is an independent
+      reviewer's verdict. Approve to accept the fix, or send it back with what is missing.
+    on_fail: { goto: fix }

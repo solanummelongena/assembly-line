@@ -52,6 +52,8 @@ The starter catalog that ships with `asm`:
 |---|---|---|
 | `starter/software-feature` | engineering | spec, plan, build step by step, run the checks, independent review, delivery note |
 | `starter/software-feature-pr` | engineering | the same, then commit, push and open a pull request after a required sign-off |
+| `starter/bug-fix` | engineering | show the bug failing, find the cause, fix, show the same command passing, independent review, sign-off on the evidence |
+| `starter/lesson-to-check` | engineering, platform | turn a correction people keep giving into a lint rule, test or script |
 | `starter/docs-update` | docs, engineering, support | outline, edit the pages, docs check, independent review |
 | `starter/design-spec` | design, product | problem, three options, design spec, independent review, owner sign-off |
 | `starter/product-brief` | product, design, marketing | frame, research, brief, independent review, owner sign-off |
@@ -60,13 +62,15 @@ The starter catalog that ships with `asm`:
 | `starter/support-reply` | support, customer success | case notes, draft reply, independent check, a person approves sending |
 | `starter/independent-review` | any | building block: a reviewer who did not do the work judges it |
 
-## Three ways to use it
+## Where you can use it
 
 | Where you work | How |
 |---|---|
 | **A terminal** | `asm run ...` launches agent CLIs headless for each station and stops at gates. Add `--json` for scripts and CI. |
 | **Inside an agent harness** | `asm install <harness>` writes an [Agent Skill](https://agentskills.io) the harness picks up. Ask it to "run the software-feature line for X"; the session does the stations itself and calls `asm` to move the run along. |
-| **A chat app** | `asm mcp` serves the same operations over the Model Context Protocol. `asm install claude-code --mcp` or `asm install cursor --mcp` writes the config. |
+| **A chat app** | `asm mcp` serves the same operations over the Model Context Protocol. `asm install claude-code --mcp` or `asm install cursor --mcp` writes the config. A chat app on the web connects to a [shared server](#shared-server) instead. |
+| **A browser** | `asm serve` gives a team a run board, a page per run with Approve and Send back, a form to start runs, and stats. See [Shared server](#shared-server). |
+| **Slack and tickets** | Gates and endings are posted to a channel, with Approve and Send back buttons; a run can start from a GitHub, Jira or Linear ticket and reports back on it. See [Chat and tickets](#chat-and-tickets). |
 
 A run's state is files under `.assembly-line/runs/<id>/`, so you can start in one place
 and continue in another.
@@ -319,6 +323,43 @@ harnesses:
 took, and per harness and model: calls, failures, rate limits, average time, how often
 its work was sent back, and how its reviews split between approve and revise.
 
+### Cost and budgets
+
+Where a harness reports what a call cost, `asm` records it on the run, per station and
+per call. `asm status` shows the running total and `asm stats` adds cost and token
+columns per line and per model. Claude Code reports cost itself. For a harness that
+reports only token counts, give prices and the cost is estimated (and marked as such):
+
+```yaml
+pricing:                       # US dollars per million tokens, by model name pattern
+  "gpt-5*": { input: 1.25, output: 10 }
+limits:
+  run_budget_usd: 5            # a run stops before starting a call once it has cost this much
+  daily_budget_usd: 50         # no new agent work in this project once today's runs cost this much
+```
+
+A run that hits a budget stops as failed with the reason; raise the budget and
+`asm retry` carries on from the same station. Calls whose harness reports neither cost
+nor tokens count as zero, so a budget is a floor on spending, not a guarantee.
+
+### Cloud agents as workers
+
+A station can be done by a hosted agent instead of a CLI on this machine. `cursor-cloud`
+is built in: set `CURSOR_API_KEY` and route a role to it.
+
+```yaml
+routing:
+  roles:
+    implementer: { harness: cursor-cloud }
+```
+
+`asm` sends the station's instructions with the repository address and a branch name,
+waits for the job, takes the agent's reply as the station's output, and for a station
+that changes files moves your checkout onto the branch the agent pushed. The project
+must have a pushed, clean working tree, because the agent works from the remote. Other
+hosted agents are described in config the same way as CLIs (`harnesses.definitions.<name>.cloud`:
+where to start a job, where to poll, which status values mean done).
+
 Supported harnesses, and how each adapter was checked:
 
 | Harness | Launched by `asm` | Driven from inside | Flags checked against |
@@ -327,8 +368,9 @@ Supported harnesses, and how each adapter was checked:
 | Gemini CLI | yes | skill in `.agents/skills` | `gemini` 0.73.0 `--help` |
 | pi | yes | skill in `.agents/skills` | `pi` 0.73.1 `--help` |
 | OpenCode | yes | skill in `.agents/skills` | `opencode` 1.19.6 `run --help` |
-| Codex CLI | yes | skill in `.agents/skills` + `AGENTS.md` | **not checked against a real binary** |
+| Codex CLI | yes | skill in `.agents/skills` + `AGENTS.md` | `codex` 0.177.3 `exec --help`; **not run** (no account in the test environment) |
 | Cursor CLI | yes | skill in `.cursor/skills`, MCP | **not checked against a real binary** |
+| Cursor Cloud | yes, over its API | n/a | written from the published v0 API reference and tested against a local stand-in; **not run against the live service** |
 | Antigravity | no | skill in `.agents/skills` | n/a |
 
 Adapters are data. If a CLI changes its flags, or you use one that is not listed, define
@@ -343,6 +385,126 @@ harnesses:
       family: openai
       args: { base: [run], prompt: ["{prompt}"], model: ["--model", "{model}"] }
 ```
+
+## Shared server
+
+One person's terminal is enough to use `asm`. A team gets more from a server: everyone
+sees the same runs, sign-offs are tied to who people are, and what someone may do is
+decided on the server rather than on their own machine.
+
+```bash
+asm server init shop=/srv/checkouts/shop      # writes ~/.assembly-line/server.yaml
+asm server token ana@example.com --role admin # prints an API token once; only its hash is stored
+asm serve --port 4680                         # http://127.0.0.1:4680
+```
+
+The web page has a run board (needs a person, in progress, done, stopped), a page per run
+with its stations, artifacts, activity and the Approve and Send back buttons, a form to
+start a run from any line, and stats. It is plain HTML and JavaScript with no build step.
+
+The server works on runs in the background, one at a time per project because runs in a
+project share its checkout. Cancelling a run stops the agent or command in flight. If the
+server stops mid-run, the run shows as interrupted and can be resumed.
+
+**Who you are.** `auth.mode` in `server.yaml`:
+
+| Mode | How people sign in |
+|---|---|
+| `tokens` (default) | an API token per person, pasted into the page or given to `asm login` |
+| `header` | your single sign-on proxy sets a header (`x-forwarded-email` by default) and the server trusts it only from `auth.trusted_proxies`; tokens still work for the CLI and chat apps |
+| `none` | no sign-in; the server answers only on the machine it runs on |
+
+**What you may do.** Roles are `viewer`, `runner`, `approver`, `admin`. Rules narrow that
+by line and group (groups come from `users.<name>.groups` or the proxy's groups header):
+
+```yaml
+users:
+  ana@example.com: { role: admin }
+  ben@example.com: { role: approver, groups: [payments-leads] }
+default_role: viewer            # for people the sign-on lets in but this file does not list; "none" turns them away
+rules:
+  - lines: "payments-*"         # also matches a project line that extends a template named this way
+    view: [payments, payments-leads]
+    run: [payments]
+    approve: [payments-leads]
+separate_approver: true         # a required sign-off cannot come from whoever started the run
+```
+
+People who may not see a line do not see its runs, artifacts or stats either.
+
+**From your own machine.** `asm login <address> --token <token>`, then the usual commands
+with `remote` in front: `asm remote run`, `status`, `watch`, `approve`, `reject`,
+`artifact`, `log`, `retry`, `cancel`, `stats`, `lessons`. By default the server's agents
+do the stations. `--by me` leaves them to you (`asm remote station show`, then
+`asm remote station done --output name=file`), which works for stations that produce
+documents but not for ones that change project files.
+
+**From a chat app on the web.** The server speaks MCP at `/mcp?project=<name>` with the
+same tools as `asm mcp`. Give the app that address and a token as an
+`Authorization: Bearer` header; it then acts as that person, with their permissions.
+
+**Started by another system.** A trigger starts one fixed line and has its own secret, so
+an alerting tool or a nightly job can start that run and do nothing else:
+
+```yaml
+triggers:
+  - { name: latency-alert, project: shop, line: starter/bug-fix, secret_env: ALERT_SECRET,
+      request: "An alert fired. Find out why.", params: { repro_command: "./scripts/latency-check.sh" } }
+```
+
+```bash
+curl -X POST https://asm.example.com/trigger/latency-alert \
+  -H "Authorization: Bearer $ALERT_SECRET" -d '{"request": "p95 checkout latency above 2 s"}'
+```
+
+Put the server behind HTTPS before using it beyond one machine; it does not terminate TLS
+itself.
+
+## Chat and tickets
+
+Secrets are named by environment variable in the config, never written into it.
+
+```yaml
+# .assembly-line/config.yaml
+connectors:
+  slack: { token_env: SLACK_BOT_TOKEN, channel: C0123456 }   # or just { webhook_env: SLACK_WEBHOOK }
+  github: { token_env: GITHUB_TOKEN }
+  jira: { base_url: https://acme.atlassian.net, email_env: JIRA_EMAIL, token_env: JIRA_TOKEN }
+  linear: { key_env: LINEAR_API_KEY }
+```
+
+- **Slack.** When a run reaches a gate or ends, a message goes to the channel. With a bot
+  token and a shared server the gate message has **Approve** and **Send back** buttons.
+  Point the Slack app's interactivity URL at `<server>/connect/slack/actions`, and in
+  `server.yaml` set `slack: { signing_secret_env: SLACK_SIGNING_SECRET, users: { U012AB: ben@example.com } }`.
+  A click is checked against Slack's signature, mapped to that person, and held to the
+  same permissions as the web page.
+- **Tickets.** `asm run <line> --ticket github:owner/repo#12` (or `jira:KEY-1`,
+  `linear:ENG-1`) takes the ticket's title and text as the request. The run comments on
+  the ticket when it waits for sign-off and when it ends (`comment_on_ticket: false`
+  turns that off).
+
+A chat or ticket system being down never stops a run; the failure is recorded in the
+run's log.
+
+These connectors were written from each service's API reference and tested against local
+stand-ins. They have not been run against the live services.
+
+## Learning from what gets sent back
+
+Every time a person, a reviewer or a check sends work back, the reason is kept in the
+run's log. `asm lessons` lists them by line and station, with whose work it was:
+
+```
+software-feature: work at "build" sent back 4 time(s)
+  2026-12-10  ben@example.com, on work by claude-code (sonnet)
+      Handlers must not import from the database layer directly.
+```
+
+Something said more than once is better as a check that fails by itself than as another
+sentence in an instructions file. `asm run starter/lesson-to-check "<the correction>"`
+has an agent propose the lint rule, test or script, add it after you approve the
+proposal, and prove it flags a bad example and passes a good one.
 
 ## What is on disk
 
@@ -359,16 +521,23 @@ harnesses:
 
 ## Not built yet
 
-- A server: single sign-on, roles and permissions, a shared run board, cross-machine
-  runs. Today access control is the catalog's git repo, and policy is enforced on the
-  machine that runs `asm`, so a determined person can bypass it locally.
-- Parallel stations, scheduled and event-triggered runs.
-- Cloud agents as workers (Cursor Cloud, Codex cloud).
-- Cost tracking and budgets. `asm stats` reports time and pass rates per model; token
-  cost is not recorded.
-- A pull request integration beyond the `software-feature-pr` template, which commits,
-  pushes and calls `gh pr create` after a required sign-off. Nothing watches the pull
-  request afterwards.
+- Parallel work. Stations run one after another, and a shared server works on one run per
+  project at a time because runs share the project's checkout. Running several at once
+  needs a checkout per run.
+- Scheduled runs. A trigger can be called by any scheduler (cron and `curl`), but the
+  server has no clock of its own.
+- Watching a pull request after it is opened (review comments, failing CI), and merging.
+- An admin page. People, roles and rules are edited in `server.yaml`, and the server
+  reads it at start.
+- OAuth sign-in for chat apps. A chat app connects to the server's MCP address with a
+  token in a header; apps that only offer OAuth for connectors cannot connect yet. There
+  is also no built-in OIDC or SAML: single sign-on means a proxy in front that sets a header.
+- Cost for harnesses other than Claude Code works only where the harness reports token
+  counts and you supply prices; the adapters for Codex, Gemini, pi and OpenCode do not
+  read usage yet.
+- Not yet tried against the real thing: the Cursor CLI adapter, Cursor Cloud, Slack,
+  GitHub Issues, Jira, Linear, single sign-on behind a real proxy, and opening a pull
+  request on GitHub. Each is tested against a local stand-in.
 
 ## Development
 

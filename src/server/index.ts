@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { runSummary } from '../app.js';
 import { fetchTicket, slackApi, ticketRequest, verifySlack } from '../connect.js';
 import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun, type EngineDeps } from '../engine.js';
 import { invokeHarness, isAllowed, type Invoker } from '../harness.js';
+import { collectLessons, describeLessons } from '../lessons.js';
 import { resolveLine } from '../line.js';
 import { handleMcp, type McpContext, type McpRequest } from '../mcp.js';
 import { collectStats, describeStats } from '../stats.js';
@@ -245,6 +247,16 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       return { stats, text: describeStats(stats) };
     }
 
+    if (kind === 'lessons' && method === 'GET') {
+      const by = query.get('by');
+      const lessons = collectLessons(project, {
+        line: query.get('line') ?? undefined,
+        by: by === 'person' || by === 'reviewer' || by === 'check' ? by : undefined,
+        visible: (run) => !denied(cfg, who, 'view', run.line),
+      });
+      return { lessons, text: describeLessons(lessons) };
+    }
+
     if (kind !== 'runs') throw new HttpError(404, 'No such address.');
 
     if (!id && method === 'GET') {
@@ -446,6 +458,44 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     return undefined;
   }
 
+  // ------------------------------------------------------------ triggers
+
+  /**
+   * Start a run because something else happened: an alert fired, a nightly job ran, a
+   * form was submitted. Each trigger starts one fixed line, and is called with its own
+   * secret, so whatever calls it can do that and nothing else.
+   */
+  async function trigger(name: string, raw: string, headers: http.IncomingHttpHeaders): Promise<unknown> {
+    const t = (cfg.triggers ?? []).find((x) => x.name === name);
+    const expected = t ? env[t.secret_env] : undefined;
+    const given = /^Bearer\s+(.+)$/i.exec(String(headers.authorization ?? ''))?.[1]?.trim() ?? '';
+    const a = crypto.createHash('sha256').update(given).digest();
+    const b = crypto.createHash('sha256').update(expected ?? '').digest();
+    // The same answer for a wrong name and a wrong secret, so names cannot be guessed.
+    if (!t || !expected || !crypto.timingSafeEqual(a, b)) throw new HttpError(401, 'Unknown trigger, or wrong secret.');
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = raw.trim().startsWith('{') ? JSON.parse(raw) : undefined;
+      if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
+    } catch {
+      // not JSON: the whole body is the request
+    }
+    const said = typeof body.request === 'string' ? body.request : typeof body.text === 'string' ? body.text : Object.keys(body).length ? JSON.stringify(body, null, 2) : raw.trim();
+    const project = projectOf(t.project);
+    const line = resolveLine(t.line, project.ctx);
+    const actor = `trigger:${t.name}`;
+    const run = startRun({
+      line,
+      request: [t.request?.trim(), said].filter(Boolean).join('\n\n'),
+      params: { ...(t.params ?? {}) },
+      projectDir: project.dir,
+      auto: project.loaded.config.autonomy === 'auto',
+      actor,
+    });
+    await launch(t.project, project, actor, run, (deps) => advance(run, deps));
+    return { id: run.id, line: line.name, url: publicUrl ? `${publicUrl}/#/${t.project}/runs/${run.id}` : undefined };
+  }
+
   // ------------------------------------------------------------ plumbing
 
   function readBody(req: http.IncomingMessage): Promise<string> {
@@ -509,6 +559,11 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       if (url.pathname === '/connect/slack/actions' && method === 'POST') {
         const out = await slackActions(await readBody(req), req.headers);
         return out === undefined ? send(res, 200, '', 'text/plain') : send(res, 200, out);
+      }
+
+      if (parts[0] === 'trigger' && parts[1] && parts.length === 2) {
+        if (method !== 'POST') return send(res, 405, { error: 'Triggers answer POST requests only.' });
+        return send(res, 200, await trigger(decodeURIComponent(parts[1]), await readBody(req), req.headers));
       }
 
       if (url.pathname === '/mcp') {

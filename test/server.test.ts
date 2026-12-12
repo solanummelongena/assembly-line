@@ -37,7 +37,7 @@ interface Rig {
 }
 
 /** A server over a throwaway project whose agent stations are done by the built-in stand-in. */
-async function rig(change: (cfg: ServerConfig) => void = () => undefined, lines: Record<string, string> = { note: NOTE }): Promise<Rig> {
+async function rig(change: (cfg: ServerConfig) => void = () => undefined, lines: Record<string, string> = { note: NOTE }, env: Record<string, string> = {}): Promise<Rig> {
   const sb = sandbox();
   write(path.join(sb.project, '.assembly-line', 'config.yaml'), 'routing:\n  default: { harness: mock }\n');
   for (const [name, yaml] of Object.entries(lines)) localLine(sb, name, yaml);
@@ -48,7 +48,7 @@ async function rig(change: (cfg: ServerConfig) => void = () => undefined, lines:
   const tokens: Record<string, string> = {};
   for (const [user, role] of [['ana', 'admin'], ['ben', 'approver'], ['rae', 'runner'], ['cy', 'viewer']] as const) tokens[user] = addToken(cfg, user, 'default', role);
   change(cfg);
-  const at = await listen(cfg, { port: 0, host: '127.0.0.1' }, { localUser: 'me' });
+  const at = await listen(cfg, { port: 0, host: '127.0.0.1' }, { localUser: 'me', env: { ...process.env, ...env } });
   const call: Rig['call'] = async (who, method, route, body, headers = {}) => {
     const res = await fetch(`${at.url}${route}`, {
       method,
@@ -365,6 +365,48 @@ test('server: the command line works against it as a remote', async () => {
     assert.match(await remote(['stats'], {}), /Runs: 1/);
     assert.equal(JSON.parse(await remote(['status'], { json: true })).created_by, 'rae');
     await assert.rejects(() => login(r.at.url, { token: 'asm_nope' }), /Sign in with an API token/);
+  } finally {
+    await r.close();
+  }
+});
+
+test('server: a trigger lets another system start one fixed line with its own secret; sent-back reasons are kept as lessons', async () => {
+  const r = await rig(
+    (cfg) => (cfg.triggers = [{ name: 'latency-alert', project: 'shop', line: 'note', secret_env: 'ALERT_SECRET', request: 'An alert fired. Write up what to check.' }]),
+    undefined,
+    { ALERT_SECRET: 's3cret' },
+  );
+  const fire = async (name: string, secret: string | undefined, body: string, method = 'POST') => {
+    const res = await fetch(`${r.at.url}/trigger/${name}`, { method, headers: secret ? { authorization: `Bearer ${secret}` } : {}, body: method === 'POST' ? body : undefined });
+    return { status: res.status, data: (await res.json()) as any };
+  };
+  try {
+    // A wrong secret and a wrong name get the same answer.
+    const wrong = await fire('latency-alert', 'nope', '{}');
+    const unknown = await fire('no-such', 's3cret', '{}');
+    assert.deepEqual([wrong.status, unknown.status], [401, 401]);
+    assert.equal(wrong.data.error, unknown.data.error);
+    assert.equal((await fire('latency-alert', undefined, '{}')).status, 401);
+    assert.equal((await fire('latency-alert', 's3cret', '', 'GET')).status, 405);
+    assert.deepEqual((await r.call('ana', 'GET', '/api/projects/shop/runs')).data.runs, []);
+
+    const fired = await fire('latency-alert', 's3cret', JSON.stringify({ request: 'p95 latency of checkout is above 2 s' }));
+    assert.equal(fired.status, 200);
+    const run = await r.settle('ana', fired.data.id);
+    assert.deepEqual([run.status, run.created_by, run.line], ['awaiting-approval', 'trigger:latency-alert', 'note']);
+    assert.equal(run.request, 'An alert fired. Write up what to check.\n\np95 latency of checkout is above 2 s');
+    // Plain text works too.
+    const plain = await fire('latency-alert', 's3cret', 'disk is 91% full');
+    assert.match((await r.settle('ana', plain.data.id)).request, /disk is 91% full$/);
+
+    // A person sends the first one back; the reason shows up under lessons.
+    await r.call('ben', 'POST', `/api/projects/shop/runs/${run.id}/decision`, { decision: 'reject', feedback: 'Name the dashboard to look at.' });
+    await r.settle('ana', run.id);
+    const { lessons, text } = (await r.call('cy', 'GET', '/api/projects/shop/lessons')).data;
+    assert.equal(lessons.length, 1);
+    assert.deepEqual([lessons[0].by, lessons[0].actor, lessons[0].station, lessons[0].sentTo, lessons[0].text], ['person', 'ben', 'sign-off', 'draft', 'Name the dashboard to look at.']);
+    assert.match(text, /note: work at "draft" sent back 1 time\(s\)/);
+    assert.match(text, /asm run starter\/lesson-to-check/);
   } finally {
     await r.close();
   }
