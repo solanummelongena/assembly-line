@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>assembly-line requirements and architecture</title>
+<style>
+/* Layout idea: a technical data sheet. One column of text at reading width, figures and the
+   requirement ledger running wider, a hazard-stripe band as the only ornament. */
+:root {
+  --bg: #f3f5f7;
+  --panel: #ffffff;
+  --ink: #16202b;
+  --muted: #566373;
+  --line: #cdd5dd;
+  --accent: #e6a200;
+  --accent-ink: #8a5800;
+  --steel: #2f4a66;
+  --built: #1b7448;
+  --built-bg: #e2f3ea;
+  --partial: #8a5800;
+  --partial-bg: #fbf0d6;
+  --notyet: #5d6b7a;
+  --notyet-bg: #e9edf1;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f151b;
+    --panel: #18212b;
+    --ink: #e6ebf0;
+    --muted: #9ba8b6;
+    --line: #2d3a48;
+    --accent: #ffc233;
+    --accent-ink: #ffc233;
+    --steel: #8fb3d9;
+    --built: #62d39b;
+    --built-bg: #143325;
+    --partial: #f2bb4d;
+    --partial-bg: #3a2c0c;
+    --notyet: #a3b0be;
+    --notyet-bg: #242e3a;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 var(--sans); }
+.stripe { height: 10px; background: repeating-linear-gradient(-45deg, var(--accent) 0 14px, var(--ink) 14px 28px); }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 20px 80px; }
+header { padding: 44px 0 8px; }
+.eyebrow { font: 600 12px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent-ink); margin: 0 0 14px; }
+h1 { font-size: clamp(34px, 6vw, 52px); line-height: 1.05; letter-spacing: -.02em; margin: 0 0 14px; font-weight: 800; }
+h1 span { font-family: var(--mono); font-weight: 700; letter-spacing: -.04em; }
+h2 { font-size: 26px; line-height: 1.2; letter-spacing: -.01em; margin: 64px 0 12px; text-wrap: balance; }
+h3 { font-size: 13px; font-family: var(--mono); font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); margin: 36px 0 10px; }
+p, ul, ol.steps { max-width: 68ch; }
+p { margin: 0 0 14px; }
+.lede { font-size: 19px; line-height: 1.5; color: var(--ink); }
+.meta { font: 13px/1.4 var(--mono); color: var(--muted); }
+a { color: inherit; text-decoration-color: var(--accent); text-underline-offset: 3px; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+code { font: .88em var(--mono); background: var(--notyet-bg); padding: .1em .35em; border-radius: 4px; }
+nav { display: flex; flex-wrap: wrap; gap: 8px 22px; padding: 16px 0; margin-top: 22px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 14px; }
+.tally { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 26px 0 0; max-width: 620px; }
+.tally div { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+.tally b { display: block; font: 700 30px/1 var(--mono); font-variant-numeric: tabular-nums; }
+.tally span { font-size: 13px; color: var(--muted); }
+.tally .built b { color: var(--built); } .tally .partial b { color: var(--partial); } .tally .notyet b { color: var(--notyet); }
+figure { margin: 26px 0 30px; }
+.fig { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; overflow-x: auto; }
+.fig svg { display: block; width: 100%; min-width: 760px; height: auto; font-family: var(--sans); }
+figcaption { font-size: 14px; color: var(--muted); margin-top: 10px; max-width: 78ch; }
+svg .b { fill: var(--bg); stroke: var(--line); stroke-width: 1.2; }
+svg .b.hot { stroke: var(--accent); stroke-width: 2; }
+svg .b.alt { stroke-dasharray: 5 3; stroke: var(--steel); }
+svg .core { fill: none; stroke: var(--steel); stroke-width: 1.4; stroke-dasharray: 6 4; }
+svg .chip { fill: var(--partial-bg); stroke: var(--accent); stroke-width: 1; }
+svg .t { fill: var(--ink); font-size: 14px; font-weight: 700; }
+svg .s { fill: var(--muted); font-size: 12px; }
+svg .s.dim { opacity: .8; font-size: 11.5px; }
+svg .s.acc { fill: var(--accent-ink); font-weight: 600; }
+svg .cap { fill: var(--muted); font: 600 10.5px var(--mono); letter-spacing: .08em; }
+svg .ln { stroke: var(--muted); stroke-width: 1.4; fill: none; }
+svg .div { stroke: var(--line); stroke-width: 1; }
+svg .back { stroke: var(--accent-ink); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+svg .gate { fill: var(--accent); stroke: var(--accent-ink); stroke-width: 1; }
+svg .ah { fill: var(--muted); }
+svg .ah.acc { fill: var(--accent-ink); }
+dl.terms { display: grid; grid-template-columns: 9rem 1fr; gap: 8px 18px; max-width: 760px; margin: 18px 0; }
+dl.terms dt { font: 600 14px var(--mono); color: var(--accent-ink); }
+dl.terms dd { margin: 0; }
+ol.steps { padding-left: 1.3em; }
+ol.steps li { margin-bottom: 8px; }
+.tablewrap { overflow-x: auto; margin: 18px 0; }
+table { border-collapse: collapse; width: 100%; min-width: 620px; font-size: 14.5px; }
+th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font: 600 12px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+td:first-child { white-space: nowrap; font-family: var(--mono); font-size: 13.5px; }
+pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.5 var(--mono); margin: 16px 0; }
+ol.reqs { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.req { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr) 7.6rem; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--line); align-items: start; }
+.num { font: 600 14px/1.6 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+.what { margin: 0; max-width: 70ch; }
+.note { margin: 5px 0 0; font-size: 14px; color: var(--muted); max-width: 70ch; }
+.pill { justify-self: end; font: 600 12px/1 var(--sans); padding: 6px 10px; border-radius: 999px; white-space: nowrap; }
+.pill.built { color: var(--built); background: var(--built-bg); }
+.pill.partial { color: var(--partial); background: var(--partial-bg); }
+.pill.notyet { color: var(--notyet); background: var(--notyet-bg); }
+ul.later { columns: 2; column-gap: 36px; max-width: none; padding-left: 1.1em; }
+ul.later li { break-inside: avoid; margin-bottom: 7px; }
+footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line); font-size: 13.5px; color: var(--muted); }
+@media (max-width: 640px) {
+  .req { grid-template-columns: 2.2rem minmax(0, 1fr); }
+  .pill { grid-column: 2; justify-self: start; }
+  dl.terms { grid-template-columns: 1fr; gap: 2px; } dl.terms dd { margin-bottom: 10px; }
+  ul.later { columns: 1; }
+  .tally { grid-template-columns: 1fr; }
+}
+@media print { .stripe { display: none; } body { background: #fff; } .fig { break-inside: avoid; } }
+</style>
+</head>
+<body>
+<div class="stripe"></div>
+<div class="wrap">
+<header>
+  <p class="eyebrow">Requirements and architecture</p>
+  <h1><span>assembly-line</span></h1>
+  <p class="lede">A software factory you can reshape. Work moves down a line of stations that write a spec, build, run checks, get an independent review, and stop for a person where a person should decide. Lines are plain files, shared between teams as templates, and run on whichever agent tool each person already uses.</p>
+  <p class="meta">Version 0.1.0 &middot; 12 December 2026</p>
+  <div class="tally" aria-label="Requirement status">
+    <div class="built"><b>23</b><span>of 48 requirements built</span></div>
+    <div class="partial"><b>19</b><span>partly built</span></div>
+    <div class="notyet"><b>6</b><span>not started</span></div>
+  </div>
+  <nav aria-label="Sections">
+    <a href="#how">How a run works</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#templates">Templates and policy</a>
+    <a href="#models">Models and harnesses</a>
+    <a href="#requirements">Requirements</a>
+    <a href="#later">Nice to have</a>
+    <a href="#checked">What has been checked</a>
+  </nav>
+</header>
+
+<h2 id="how">How a run works</h2>
+<p>You give a line a request in your own words. The line carries it from station to station. Each station produces files that later stations read, so nothing depends on one agent's memory of the conversation.</p>
+<dl class="terms">
+  <dt>line</dt><dd>An ordered list of stations, written in a YAML file.</dd>
+  <dt>station</dt><dd>One step: agent work, a shell check, or a person's decision.</dd>
+  <dt>run</dt><dd>One request moving down a line. Its state is a folder of files.</dd>
+  <dt>gate</dt><dd>A point where the run stops until a person approves or rejects.</dd>
+  <dt>role</dt><dd>What kind of work a station needs, such as planner or reviewer. Settings decide which tool and model fill each role.</dd>
+  <dt>harness</dt><dd>An agent tool such as Claude Code, Codex, Cursor, Gemini CLI, pi or OpenCode.</dd>
+  <dt>catalog</dt><dd>A folder or git repo of shared templates, usually one per org.</dd>
+</dl>
+<figure>
+  <div class="fig"><svg viewBox="0 0 960 300" role="img" aria-label="A run moves through spec, plan, build, verify, review and deliver. A person approves after spec and after deliver. A failed check or a revise verdict sends the work back to build with the feedback.">
+<defs>
+<marker id="fa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+<marker id="fb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah acc" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<rect class="b" x="24" y="118" width="112" height="56" rx="6"/>
+<text class="t" x="80.0" y="151" text-anchor="middle">spec</text>
+<text class="s" x="80.0" y="194" text-anchor="middle">planner</text>
+<text class="s dim" x="80.0" y="210" text-anchor="middle">strong model</text>
+<rect class="b" x="176" y="118" width="112" height="56" rx="6"/>
+<text class="t" x="232.0" y="151" text-anchor="middle">plan</text>
+<text class="s" x="232.0" y="194" text-anchor="middle">planner</text>
+<text class="s dim" x="232.0" y="210" text-anchor="middle">strong model</text>
+<rect class="b" x="328" y="118" width="112" height="56" rx="6"/>
+<text class="t" x="384.0" y="151" text-anchor="middle">build</text>
+<text class="s" x="384.0" y="194" text-anchor="middle">implementer</text>
+<text class="s dim" x="384.0" y="210" text-anchor="middle">standard model</text>
+<rect class="b alt" x="480" y="118" width="112" height="56" rx="6"/>
+<text class="t" x="536.0" y="151" text-anchor="middle">verify</text>
+<text class="s" x="536.0" y="194" text-anchor="middle">shell check</text>
+<text class="s dim" x="536.0" y="210" text-anchor="middle">runs your tests</text>
+<rect class="b" x="632" y="118" width="112" height="56" rx="6"/>
+<text class="t" x="688.0" y="151" text-anchor="middle">review</text>
+<text class="s" x="688.0" y="194" text-anchor="middle">reviewer</text>
+<text class="s dim" x="688.0" y="210" text-anchor="middle">independent</text>
+<rect class="b" x="784" y="118" width="112" height="56" rx="6"/>
+<text class="t" x="840.0" y="151" text-anchor="middle">deliver</text>
+<text class="s" x="840.0" y="194" text-anchor="middle">mechanical</text>
+<text class="s dim" x="840.0" y="210" text-anchor="middle">fast model</text>
+<line class="ln" x1="136" y1="146.0" x2="147.0" y2="146.0"/>
+<path class="gate" d="M156.0 137.0 L165.0 146.0 L156.0 155.0 L147.0 146.0 z"/>
+<line class="ln" x1="165.0" y1="146.0" x2="175" y2="146.0" marker-end="url(#fa)"/>
+<text class="s acc" x="156.0" y="108" text-anchor="middle">gate</text>
+<line class="ln" x1="288" y1="146.0" x2="327" y2="146.0" marker-end="url(#fa)"/>
+<line class="ln" x1="440" y1="146.0" x2="479" y2="146.0" marker-end="url(#fa)"/>
+<line class="ln" x1="592" y1="146.0" x2="631" y2="146.0" marker-end="url(#fa)"/>
+<line class="ln" x1="744" y1="146.0" x2="783" y2="146.0" marker-end="url(#fa)"/>
+<line class="ln" x1="896" y1="146.0" x2="909" y2="146.0"/>
+<path class="gate" d="M918 137.0 L927 146.0 L918 155.0 L909 146.0 z"/>
+<text class="s acc" x="918" y="108" text-anchor="middle">gate</text>
+<text class="s" x="918" y="194" text-anchor="middle">done</text>
+<polyline class="back" points="536.0,118 536.0,72 400.0,72 400.0,117" marker-end="url(#fb)"/>
+<text class="s acc" x="468.0" y="64" text-anchor="middle">check fails</text>
+<polyline class="back" points="688.0,118 688.0,34 368.0,34 368.0,117" marker-end="url(#fb)"/>
+<text class="s acc" x="528.0" y="26" text-anchor="middle">reviewer says REVISE: sent back with the review</text>
+<path class="gate" d="M40 249 L49 258 L40 267 L31 258 z"/>
+<text class="s" x="58" y="262">a person approves, or rejects with what should change</text>
+<line class="back" x1="440" y1="258" x2="478" y2="258" marker-end="url(#fb)"/>
+<text class="s" x="488" y="262">the earlier station runs again with the feedback, a limited number of times</text>
+</svg></div>
+  <figcaption>The starter line for a software feature. A failed check or a reviewer's REVISE sends the work back to the build station with the reason attached. After a set number of attempts the run stops and reports why.</figcaption>
+</figure>
+<ol class="steps">
+  <li><strong>Start.</strong> <code>asm run starter/software-feature "Add CSV export"</code> copies the line into a new run folder, so later template changes cannot alter a run in flight.</li>
+  <li><strong>Each station gets a work packet.</strong> It is a Markdown file holding the request, the task, the input files to read, the output files to write, and the rules. The same packet works for any agent or for a person.</li>
+  <li><strong>Checks decide.</strong> A shell station passes or fails on its exit code. Model review comes after the checks, not instead of them.</li>
+  <li><strong>Reviews are independent.</strong> A station marked independent is never judged in the builder's own context. Settings can also require a model from a different lab.</li>
+  <li><strong>Gates stop for a person.</strong> <code>asm approve</code> moves on. <code>asm reject --feedback "..."</code> reruns the station with what you said.</li>
+  <li><strong>Everything is recorded.</strong> Each action lands in an audit file with who or what did it and when.</li>
+</ol>
+<figure>
+  <div class="fig"><svg viewBox="0 0 960 190" role="img" aria-label="In worker mode the engine launches an agent CLI with the work packet and collects its reply. In host mode the engine writes the packet and waits while your own session does the work, then continues when the session reports it is done.">
+<defs>
+<marker id="ma" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+<marker id="mb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah acc" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<text class="cap" x="20" y="20">WORKER MODE: asm launches the agent</text>
+<rect class="b" x="20" y="36" width="120" height="60" rx="6"/>
+<text class="t" x="80.0" y="71" text-anchor="middle">Engine</text>
+<rect class="b" x="230" y="36" width="130" height="60" rx="6"/>
+<text class="t" x="295.0" y="64" text-anchor="middle">Agent CLI</text>
+<text class="s" x="295.0" y="80" text-anchor="middle">headless</text>
+<line class="ln" x1="140" y1="56" x2="228" y2="56" marker-end="url(#ma)"/>
+<text class="s" x="184" y="48" text-anchor="middle">work packet</text>
+<line class="ln" x1="230" y1="78" x2="142" y2="78" marker-end="url(#ma)"/>
+<text class="s" x="184" y="94" text-anchor="middle">reply or files</text>
+<text class="s" x="20" y="126">Used from a terminal or CI. One command runs</text>
+<text class="s" x="20" y="142">until a gate needs a person.</text>
+<line class="div" x1="440" y1="8" x2="440" y2="182"/>
+<text class="cap" x="480" y="20">HOST MODE: your session is the agent</text>
+<rect class="b" x="480" y="36" width="120" height="60" rx="6"/>
+<text class="t" x="540.0" y="71" text-anchor="middle">Engine</text>
+<rect class="b" x="720" y="36" width="220" height="60" rx="6"/>
+<text class="t" x="830.0" y="64" text-anchor="middle">Your harness session</text>
+<text class="s" x="830.0" y="80" text-anchor="middle">does the station itself</text>
+<line class="ln" x1="600" y1="56" x2="718" y2="56" marker-end="url(#ma)"/>
+<text class="s" x="659" y="48" text-anchor="middle">packet, then waits</text>
+<line class="ln" x1="720" y1="78" x2="602" y2="78" marker-end="url(#ma)"/>
+<text class="s" x="659" y="94" text-anchor="middle">asm station done</text>
+<text class="s" x="480" y="126">Used from inside Claude Code, Codex, Cursor and others, or a chat app.</text>
+<text class="s" x="480" y="142">No second agent is started, so one subscription is enough.</text>
+<text class="s" x="480" y="166">Both modes can mix in one run: your session builds, another lab's CLI reviews.</text>
+</svg></div>
+  <figcaption>A station can be done by an agent that asm launches, or by the session you are already in. This is what lets one template serve a person with a single subscription and a team with five tools.</figcaption>
+</figure>
+
+<h2 id="architecture">Architecture</h2>
+<p>There is one core and three thin ways into it. The core never holds state in memory between commands: every command reads the run's files, moves the run as far as it can, and writes them back.</p>
+<figure>
+  <div class="fig"><svg viewBox="0 0 1000 590" role="img" aria-label="Three surfaces send commands to one core. The core loads lines from catalogs, routes each station by role using layered settings, keeps run state in files, and hands each station to an agent CLI, the host session, a shell check or a person.">
+<defs>
+<marker id="aa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+<marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah acc" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<text class="cap" x="250" y="18">WHERE PEOPLE WORK</text>
+<rect class="b" x="250" y="28" width="140" height="62" rx="6"/>
+<text class="t" x="320.0" y="56" text-anchor="middle">Terminal</text>
+<text class="s" x="320.0" y="74" text-anchor="middle">asm command</text>
+<line class="ln" x1="320" y1="90" x2="320" y2="137" marker-end="url(#aa)"/>
+<rect class="b" x="410" y="28" width="140" height="62" rx="6"/>
+<text class="t" x="480.0" y="56" text-anchor="middle">Agent harness</text>
+<text class="s" x="480.0" y="74" text-anchor="middle">Agent Skill</text>
+<line class="ln" x1="480" y1="90" x2="480" y2="137" marker-end="url(#aa)"/>
+<rect class="b" x="570" y="28" width="140" height="62" rx="6"/>
+<text class="t" x="640.0" y="56" text-anchor="middle">Chat app</text>
+<text class="s" x="640.0" y="74" text-anchor="middle">MCP server</text>
+<line class="ln" x1="640" y1="90" x2="640" y2="137" marker-end="url(#aa)"/>
+<text class="s" x="492" y="118">same commands</text>
+<rect class="core" x="250" y="140" width="460" height="282" rx="8"/>
+<text class="cap" x="266" y="162">ASSEMBLY-LINE CORE</text>
+<rect class="b" x="270" y="174" width="420" height="66" rx="6"/>
+<text class="t" x="480.0" y="204" text-anchor="middle">Line loader</text>
+<text class="s" x="480.0" y="222" text-anchor="middle">resolves a template: extends, patches, locks, sub-lines</text>
+<rect class="b hot" x="270" y="256" width="420" height="66" rx="6"/>
+<text class="t" x="480.0" y="286" text-anchor="middle">Engine</text>
+<text class="s" x="480.0" y="304" text-anchor="middle">runs stations in order: gates, send-backs, retry</text>
+<rect class="b" x="270" y="338" width="420" height="66" rx="6"/>
+<text class="t" x="480.0" y="368" text-anchor="middle">Router</text>
+<text class="s" x="480.0" y="386" text-anchor="middle">maps each station&#x27;s role to a harness and a model</text>
+<line class="ln" x1="480" y1="240" x2="480" y2="255" marker-end="url(#aa)"/>
+<line class="ln" x1="480" y1="338" x2="480" y2="323" marker-end="url(#aa)"/>
+<text class="cap" x="20" y="162">WHAT GOES IN</text>
+<rect class="b" x="20" y="174" width="170" height="66" rx="6"/>
+<text class="t" x="105.0" y="197" text-anchor="middle">Catalogs</text>
+<text class="s" x="105.0" y="214" text-anchor="middle">starter, org, company</text>
+<text class="s" x="105.0" y="229" text-anchor="middle">a folder or a git repo</text>
+<line class="ln" x1="190" y1="207" x2="268" y2="207" marker-end="url(#aa)"/>
+<text class="s" x="229" y="199" text-anchor="middle">templates</text>
+<rect class="b" x="20" y="338" width="170" height="66" rx="6"/>
+<text class="t" x="105.0" y="361" text-anchor="middle">Settings</text>
+<text class="s" x="105.0" y="378" text-anchor="middle">company, org, repo, you</text>
+<text class="s" x="105.0" y="393" text-anchor="middle">enforced policy on top</text>
+<line class="ln" x1="190" y1="371" x2="268" y2="371" marker-end="url(#aa)"/>
+<text class="s" x="229" y="363" text-anchor="middle">routing</text>
+<line class="ln" x1="105" y1="240" x2="105" y2="336" marker-end="url(#aa)"/>
+<text class="s" x="113" y="292">policy</text>
+<text class="cap" x="800" y="244">WHAT IS KEPT</text>
+<rect class="b" x="800" y="256" width="180" height="66" rx="6"/>
+<text class="t" x="890.0" y="279" text-anchor="middle">Run files</text>
+<text class="s" x="890.0" y="296" text-anchor="middle">state, audit trail,</text>
+<text class="s" x="890.0" y="311" text-anchor="middle">artifacts, work packets</text>
+<line class="ln" x1="692" y1="289" x2="798" y2="289" marker-start="url(#aa)" marker-end="url(#aa)"/>
+<text class="s" x="745" y="281" text-anchor="middle">reads, writes</text>
+<text class="cap" x="50" y="440">WHO DOES EACH STATION</text>
+<polyline class="ln" points="480,422 480,452"/>
+<line class="ln" x1="155" y1="452" x2="845" y2="452"/>
+<line class="ln" x1="155" y1="452" x2="155" y2="491" marker-end="url(#aa)"/>
+<rect class="b" x="50" y="494" width="210" height="78" rx="6"/>
+<text class="t" x="155.0" y="523" text-anchor="middle">Agent CLIs, headless</text>
+<text class="s" x="155.0" y="540" text-anchor="middle">Claude Code, Codex, Cursor,</text>
+<text class="s" x="155.0" y="555" text-anchor="middle">Gemini, pi, OpenCode, yours</text>
+<line class="ln" x1="385" y1="452" x2="385" y2="491" marker-end="url(#aa)"/>
+<rect class="b" x="280" y="494" width="210" height="78" rx="6"/>
+<text class="t" x="385.0" y="523" text-anchor="middle">The host session</text>
+<text class="s" x="385.0" y="540" text-anchor="middle">the harness or chat app</text>
+<text class="s" x="385.0" y="555" text-anchor="middle">that is driving the run</text>
+<line class="ln" x1="615" y1="452" x2="615" y2="491" marker-end="url(#aa)"/>
+<rect class="b" x="510" y="494" width="210" height="78" rx="6"/>
+<text class="t" x="615.0" y="523" text-anchor="middle">Shell checks</text>
+<text class="s" x="615.0" y="540" text-anchor="middle">tests, linters,</text>
+<text class="s" x="615.0" y="555" text-anchor="middle">any command</text>
+<line class="ln" x1="845" y1="452" x2="845" y2="491" marker-end="url(#aa)"/>
+<rect class="b" x="740" y="494" width="210" height="78" rx="6"/>
+<text class="t" x="845.0" y="523" text-anchor="middle">People</text>
+<text class="s" x="845.0" y="540" text-anchor="middle">approve or reject</text>
+<text class="s" x="845.0" y="555" text-anchor="middle">at gates</text>
+<text class="s" x="492" y="442">work packet out, result back</text>
+</svg></div>
+  <figcaption>Three surfaces send the same commands to one core. The engine asks the line loader what to do next and the router who should do it, then hands that station a work packet and records the result in the run's files.</figcaption>
+</figure>
+<div class="tablewrap">
+<table>
+  <thead><tr><th>Part</th><th>File</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td>Command line</td><td>src/cli.ts</td><td>The <code>asm</code> command: init, run, status, approve, reject, retry, templates, catalogs, install.</td></tr>
+    <tr><td>Chat connector</td><td>src/mcp.ts</td><td>Serves the same operations to chat apps over the Model Context Protocol.</td></tr>
+    <tr><td>Skill installer</td><td>src/install.ts</td><td>Writes an Agent Skill into the folder each harness reads, so a session can drive runs itself.</td></tr>
+    <tr><td>Line loader</td><td>src/line.ts</td><td>Finds a line, applies extends and patches, enforces locks, expands sub-lines, fills parameters, validates.</td></tr>
+    <tr><td>Engine</td><td>src/engine.ts</td><td>Moves a run: starts stations, applies gates, sends work back, fails, retries, cancels.</td></tr>
+    <tr><td>Router</td><td>src/routing.ts</td><td>Turns a station's role into a harness and model, with fallbacks, escalation and review independence.</td></tr>
+    <tr><td>Harness adapters</td><td>src/harness.ts</td><td>How to launch each agent tool headless. Written as data, so config can correct or add one.</td></tr>
+    <tr><td>Work packets</td><td>src/packet.ts</td><td>Builds the Markdown instructions for a station and reads a verdict back out of a reply.</td></tr>
+    <tr><td>Catalogs</td><td>src/catalog.ts</td><td>Opens template catalogs from folders or git repos; clones and updates them.</td></tr>
+    <tr><td>Settings</td><td>src/config.ts</td><td>Merges the layers of settings and applies enforced policy on top.</td></tr>
+    <tr><td>Run store</td><td>src/store.ts</td><td>Reads and writes run folders and the audit trail.</td></tr>
+  </tbody>
+</table>
+</div>
+<h3>What is on disk</h3>
+<pre>.assembly-line/
+  config.yaml          project settings and pinned catalogs (committed)
+  lines/               this project's own lines (committed)
+  runs/&lt;id&gt;/           one folder per run (ignored by git)
+    run.json           state, with a copy of the line as it was at the start
+    events.jsonl       audit trail, one event per line
+    artifacts/         what stations produced: spec.md, review.md, check logs
+    packets/           the exact instructions each station was given
+~/.assembly-line/
+  config.yaml          your personal settings
+  catalogs/            git catalogs fetched to this machine</pre>
+
+<h2 id="templates">Templates and policy</h2>
+<p>An org keeps its lines in a catalog and everyone adds that catalog once. From there a person can run a template as it is, extend it and stay linked to updates, or fork it into a private copy.</p>
+<figure>
+  <div class="fig"><svg viewBox="0 0 960 330" role="img" aria-label="A company template is extended by an org template that adds a locked security check, which is extended by a line in your repo that adds its own check and test command. Updates flow down the chain. A fork is a full copy that no longer follows the template.">
+<defs>
+<marker id="ta" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+<marker id="tb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah acc" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<rect class="b" x="30" y="56" width="260" height="150" rx="6"/>
+<text class="t" x="46" y="84">Company template</text>
+<text class="s dim" x="46" y="102">catalog: company</text>
+<text class="s" x="46" y="128">spec, build, verify, review</text>
+<rect class="b" x="350" y="56" width="260" height="150" rx="6"/>
+<text class="t" x="366" y="84">Org template</text>
+<text class="s dim" x="366" y="102">catalog: payments</text>
+<text class="s" x="366" y="128">everything from company</text>
+<rect class="chip" x="366" y="140" width="228" height="26" rx="4"/>
+<text class="s acc" x="376" y="157">+ security check, locked</text>
+<rect class="b" x="670" y="56" width="260" height="150" rx="6"/>
+<text class="t" x="686" y="84">Your line</text>
+<text class="s dim" x="686" y="102">in your repo</text>
+<text class="s" x="686" y="128">everything from payments</text>
+<text class="s" x="686" y="146">test_command: make test</text>
+<rect class="chip" x="686" y="158" width="228" height="26" rx="4"/>
+<text class="s acc" x="696" y="175">+ lint check</text>
+<line class="ln" x1="350" y1="131" x2="292" y2="131" marker-end="url(#ta)"/>
+<text class="s" x="320" y="122" text-anchor="middle">extends</text>
+<line class="ln" x1="670" y1="131" x2="612" y2="131" marker-end="url(#ta)"/>
+<text class="s" x="640" y="122" text-anchor="middle">extends</text>
+<line class="back" x1="160" y1="30" x2="798" y2="30" marker-end="url(#tb)"/>
+<text class="s acc" x="480" y="20" text-anchor="middle">updates flow down the chain when the catalog is updated</text>
+<text class="s dim" x="686" y="226">cannot remove or change the locked check</text>
+<line class="ln" x1="480" y1="206" x2="480" y2="250" marker-end="url(#ta)"/>
+<text class="s" x="490" y="232">or fork</text>
+<rect class="b" x="350" y="252" width="260" height="62" rx="6"/>
+<text class="t" x="480.0" y="273" text-anchor="middle">Fork</text>
+<text class="s" x="480.0" y="290" text-anchor="middle">a full private copy: edit anything,</text>
+<text class="s" x="480.0" y="305" text-anchor="middle">no further updates</text>
+</svg></div>
+  <figcaption>Extending chains. Each level changes only what it needs to, by setting parameters and patching stations. A station the author marks locked cannot be removed or changed further down.</figcaption>
+</figure>
+<pre># .assembly-line/lines/checkout.yaml
+extends: payments/pay-feature
+with: { test_command: "make test-checkout" }
+patch:
+  - update: { id: spec, append_instructions: "State the rollout plan." }
+  - insert: { after: verify, station: { id: lint, run: "make lint" } }
+  - remove: deliver</pre>
+<p>Settings layer the same way, later wins: built-in defaults, each catalog's policy defaults, the project's config, your own config. A catalog's enforced policy is applied last and overrides all of them, for example to limit which harnesses may be launched. <code>asm doctor</code> shows which layers are in effect and what is locked.</p>
+
+<h2 id="models">Models and harnesses</h2>
+<p>A line never names a model. Stations name a role, and settings map each role to a harness and a model, so the same template works for every team.</p>
+<pre>routing:
+  default: { harness: auto }            # first installed, allowed harness
+  roles:
+    planner:     { harness: claude-code, tier: strong }
+    implementer: { tier: standard, escalate: { tier: strong }, escalate_after: 2 }
+    mechanical:  { tier: fast }
+    reviewer:    { harness: codex, fallback: [{ harness: claude-code, tier: strong }] }
+  independence: prefer-cross-family     # reviewers from another lab when one is installed</pre>
+<div class="tablewrap">
+<table>
+  <thead><tr><th>Harness</th><th>Launched by asm</th><th>Driven from inside</th><th>How the adapter was checked</th></tr></thead>
+  <tbody>
+    <tr><td>Claude Code</td><td>Yes</td><td>Skill, MCP</td><td>Real runs in read and write mode</td></tr>
+    <tr><td>Gemini CLI</td><td>Yes</td><td>Skill</td><td>Against the tool's help output</td></tr>
+    <tr><td>pi</td><td>Yes</td><td>Skill</td><td>Against the tool's help output</td></tr>
+    <tr><td>OpenCode</td><td>Yes</td><td>Skill</td><td>Against the tool's help output</td></tr>
+    <tr><td>Codex CLI</td><td>Yes</td><td>Skill, AGENTS.md</td><td>Not checked against the real tool</td></tr>
+    <tr><td>Cursor CLI</td><td>Yes</td><td>Skill, MCP</td><td>Not checked against the real tool</td></tr>
+    <tr><td>Antigravity</td><td>No</td><td>Skill</td><td>Not applicable</td></tr>
+    <tr><td>Your own</td><td>Yes, defined in config</td><td>Skill in .agents/skills</td><td>Yours to check</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="requirements">Requirements</h2>
+<p>The 48 requirements agreed for the project, with where each stands in version 0.1.0. A note says what exists today when the answer is not simply yes.</p>
+<section class="group"><h3>End-to-end flow</h3><ol class="reqs">
+<li class="req"><span class="num">01</span><div class="body"><p class="what"><strong>Intake.</strong> Turn a plain-language request into a spec with acceptance criteria, asking clarifying questions only when needed.</p><p class="note">Every starter line opens with a station that writes checkable criteria and stops for approval. Questions are recorded as stated assumptions; there is no back-and-forth interview yet.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">02</span><div class="body"><p class="what"><strong>Full run.</strong> Go from plan through build, verify, review and deliver without the user driving each step.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">03</span><div class="body"><p class="what"><strong>Adjustable autonomy.</strong> Let the user choose between stopping at every gate and running straight through.</p><p class="note">--auto skips ordinary gates. Gates marked required-approval always stop.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">04</span><div class="body"><p class="what"><strong>Verification as a station.</strong> Run tests and checks, record the evidence, and treat done as acceptance criteria demonstrably met.</p><p class="note">Shell stations pass or fail on exit code; their output is kept as an artifact.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">05</span><div class="body"><p class="what"><strong>Delivery where work lives.</strong> End in a pull request, document, ticket, deploy or report, not chat output.</p><p class="note">Runs end in files: a delivery note with a suggested commit message and pull request text. Opening the pull request or ticket is left to a station you add.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">06</span><div class="body"><p class="what"><strong>Durable runs.</strong> Pause, resume, retry a single station, and survive a crash or a closed session.</p><p class="note">State is files on disk. After a crash mid-station, cancel the run and retry it.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">07</span><div class="body"><p class="what"><strong>Human gates.</strong> Allow approvals, questions and edits at any station.</p></div><span class="pill built">Built</span></li>
+</ol></section>
+<section class="group"><h3>Surfaces</h3><ol class="reqs">
+<li class="req"><span class="num">08</span><div class="body"><p class="what"><strong>One engine, three surfaces.</strong> A terminal command, a harness plugin and a connector for chat apps, all on the same engine.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">09</span><div class="body"><p class="what"><strong>Shared run state.</strong> Start a run in one surface and continue or check it in another.</p><p class="note">Works across surfaces on one machine or checkout. Across machines needs the server.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">10</span><div class="body"><p class="what"><strong>Headless mode.</strong> Non-interactive runs with JSON output and exit codes, for CI and scripts.</p></div><span class="pill built">Built</span></li>
+</ol></section>
+<section class="group"><h3>Composable and modifiable</h3><ol class="reqs">
+<li class="req"><span class="num">11</span><div class="body"><p class="what"><strong>Lines as files.</strong> Define lines declaratively in version control, so they can be diffed and reviewed.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">12</span><div class="body"><p class="what"><strong>Small typed stations.</strong> Declared inputs and outputs, so stations can be swapped, reordered or inserted; lines can call other lines.</p><p class="note">Loading a line fails if a station reads a file no earlier station produces.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">13</span><div class="body"><p class="what"><strong>Layered config.</strong> Company defaults, then org, team, repo and user, each overriding the last.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">14</span><div class="body"><p class="what"><strong>Extension points.</strong> Custom stations, custom tools, before and after hooks, custom gates.</p><p class="note">Custom stations, shell checks as gates and custom harness definitions exist. Hooks and per-station tools do not.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">15</span><div class="body"><p class="what"><strong>Harness and model agnostic.</strong> A station declares what it needs; adapters map that to a specific harness or model.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">16</span><div class="body"><p class="what"><strong>Internal catalog.</strong> Publish and version lines and stations so teams can reuse each other&#x27;s.</p><p class="note">A catalog is a folder or git repo. Templates carry a version, and a catalog can be pinned to a branch or tag.</p></div><span class="pill built">Built</span></li>
+</ol></section>
+<section class="group"><h3>All orgs, all roles</h3><ol class="reqs">
+<li class="req"><span class="num">17</span><div class="body"><p class="what"><strong>Non-code deliverables.</strong> Product specs, analyses, docs, support replies and runbooks, each with its own notion of verified.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">18</span><div class="body"><p class="what"><strong>Role starter lines.</strong> Working templates for engineering, product, design, data, docs, support and operations.</p><p class="note">Shipped: software feature, product brief, data analysis, support reply. Design, docs and operations are still to write.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">19</span><div class="body"><p class="what"><strong>No terminal required.</strong> A non-technical user can run a line from a chat app without knowing git.</p><p class="note">The MCP server passes protocol-level tests but has not been tried in a real chat app, and asm must be installed on that machine.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">20</span><div class="body"><p class="what"><strong>Identity and permissions.</strong> Single sign-on plus roles for who can run, edit and approve each line.</p><p class="note">Today access is whatever the catalog&#x27;s git repo allows. The audit trail records the git email of whoever acted.</p></div><span class="pill notyet">Not started</span></li>
+<li class="req"><span class="num">21</span><div class="body"><p class="what"><strong>Org isolation and handoffs.</strong> Secrets, data and connectors scoped per org; a work order can pass from one org&#x27;s line to another&#x27;s.</p><p class="note">Each org can have its own catalog and policy. Scoped secrets and handoffs between lines do not exist.</p></div><span class="pill notyet">Not started</span></li>
+<li class="req"><span class="num">22</span><div class="body"><p class="what"><strong>Connectors.</strong> Code hosts, ticket trackers, chat, documents and data warehouses.</p><p class="note">A station can call any command-line tool that is installed. Nothing is built in.</p></div><span class="pill notyet">Not started</span></li>
+</ol></section>
+<section class="group"><h3>Trust and operations</h3><ol class="reqs">
+<li class="req"><span class="num">23</span><div class="body"><p class="what"><strong>Sandboxed execution.</strong> Least-privilege credentials, with secrets kept out of prompts and logs.</p><p class="note">Each harness is launched in its own read-only or write mode. assembly-line adds no sandbox of its own, and shell stations run unsandboxed.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">24</span><div class="body"><p class="what"><strong>Audit trail.</strong> Who or what did each action, approval and tool call, and when.</p><p class="note">One event per line in events.jsonl, plus the exact instructions each station was given.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">25</span><div class="body"><p class="what"><strong>Observability.</strong> Live status, logs, failure reasons, and cost and time per run and station.</p><p class="note">Status, log, failure reasons and durations are there. Cost is not.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">26</span><div class="body"><p class="what"><strong>Budgets.</strong> Cost and time caps per run, plus org quotas.</p><p class="note">Attempt limits and per-station time limits exist. Cost caps and quotas do not.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">27</span><div class="body"><p class="what"><strong>Locked policies.</strong> Admins can pin stations that teams cannot remove, and require approval for irreversible actions.</p><p class="note">Locked stations and enforced settings work, but on the machine that runs asm, so they can be bypassed locally. Real enforcement needs the server or CI.</p></div><span class="pill partial">Partly built</span></li>
+</ol></section>
+<section class="group"><h3>Getting started</h3><ol class="reqs">
+<li class="req"><span class="num">28</span><div class="body"><p class="what"><strong>Local first.</strong> One install and an init command that scaffolds a working setup on a laptop with no server.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">29</span><div class="body"><p class="what"><strong>Dry run.</strong> Preview what a line will do, and test a line against fixtures before using it for real.</p><p class="note">asm line show previews; --harness mock rehearses a run with a stand-in agent. Fixture-based tests of a line are not built.</p></div><span class="pill partial">Partly built</span></li>
+</ol></section>
+<section class="group"><h3>Any harness</h3><ol class="reqs">
+<li class="req"><span class="num">30</span><div class="body"><p class="what"><strong>Two-way adapters.</strong> Each harness works as a front door (the user steers runs from inside it) and as a worker (the engine launches it headless).</p><p class="note">Six harnesses as workers, eight as front doors. See the checks section for which were tried for real.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">31</span><div class="body"><p class="what"><strong>Shell-and-files baseline.</strong> One command plus plain files is the universal interface, since every harness can run a command and read Markdown.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">32</span><div class="body"><p class="what"><strong>Open standards first.</strong> Agent Skills, AGENTS.md and MCP before per-harness glue; the Agent Client Protocol where supported.</p><p class="note">Agent Skills, AGENTS.md and MCP are used. The Agent Client Protocol is not.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">33</span><div class="body"><p class="what"><strong>One definition, generated packaging.</strong> An install command writes each harness&#x27;s files and paths from a single source.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">34</span><div class="body"><p class="what"><strong>Capability manifest.</strong> Each adapter declares what its harness supports, and lines degrade gracefully when something is missing.</p><p class="note">Adapters are declarative and cover read and write modes. They do not yet declare hooks, sub-agents or cloud support.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">35</span><div class="body"><p class="what"><strong>Single-harness completeness.</strong> A user with one harness and one subscription gets the whole line; more models are additive.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">36</span><div class="body"><p class="what"><strong>Cloud agents as workers.</strong> Dispatch a station to a hosted agent over its API and collect the branch or pull request.</p></div><span class="pill notyet">Not started</span></li>
+<li class="req"><span class="num">37</span><div class="body"><p class="what"><strong>Harness-neutral handoff.</strong> Spec, plan and evidence live in files and the engine&#x27;s store, never inside one harness&#x27;s session.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">38</span><div class="body"><p class="what"><strong>Adapter conformance tests.</strong> Adapters are versioned separately and tested against a shared suite.</p><p class="note">Each built-in adapter&#x27;s command line is unit-tested. There is no live suite that runs every harness.</p></div><span class="pill partial">Partly built</span></li>
+</ol></section>
+<section class="group"><h3>Many models</h3><ol class="reqs">
+<li class="req"><span class="num">39</span><div class="body"><p class="what"><strong>Roles, not model names.</strong> Stations ask for a role such as planner, implementer or reviewer; a routing policy maps roles to a model and harness.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">40</span><div class="body"><p class="what"><strong>Layered routing policy.</strong> Company, org, team and user can each set or lock the mapping.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">41</span><div class="body"><p class="what"><strong>Router.</strong> Choose by task type, difficulty, cost, speed and availability, with fallbacks and escalation.</p><p class="note">Routing is by role, with capability tiers, fallbacks when a harness is missing, and escalation after failed attempts. It does not weigh cost, speed or difficulty.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">42</span><div class="body"><p class="what"><strong>Planner and worker split.</strong> The strong model decomposes work and labels each task&#x27;s difficulty; the router sends mechanical tasks to cheaper models.</p><p class="note">Planning goes to the strong tier and the plan labels each step. The build is still one station, not one dispatch per step.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">43</span><div class="body"><p class="what"><strong>Independent review.</strong> The builder never signs off its own work; a gate can require a different model family or several reviewers.</p><p class="note">Fresh-context and different-family review work. A quorum of several reviewers does not.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">44</span><div class="body"><p class="what"><strong>Checks decide, models advise.</strong> Tests, linters and type checks are the hard gate; model review sits on top.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">45</span><div class="body"><p class="what"><strong>Provider access.</strong> Subscriptions, API keys and gateways, with per-org provider allowlists and data rules.</p><p class="note">Each harness uses the login it already has. Policy can allowlist harnesses. Gateways and data rules are not built.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">46</span><div class="body"><p class="what"><strong>Rate-limit handling.</strong> Wait out or fail over when a subscription limit is hit.</p><p class="note">The run stops with the reason, and asm retry resumes it.</p></div><span class="pill notyet">Not started</span></li>
+<li class="req"><span class="num">47</span><div class="body"><p class="what"><strong>Per-model telemetry.</strong> Cost, time and pass rate per model per station, to tune the routing.</p><p class="note">Harness, model, duration and outcome are logged per station. There is no summary report and no cost.</p></div><span class="pill partial">Partly built</span></li>
+<li class="req"><span class="num">48</span><div class="body"><p class="what"><strong>Prompt overrides.</strong> Station instructions are neutral Markdown, with optional per-model variants.</p><p class="note">A line that extends a template can change instructions, but not per model.</p></div><span class="pill notyet">Not started</span></li>
+</ol></section>
+
+<h2 id="later">Nice to have</h2>
+<p>None of these is started.</p>
+<ul class="later">
+<li><strong>Parallel stations:</strong> fan work out to several agents and merge the results</li>
+<li><strong>Triggers:</strong> scheduled runs and runs started by an event, such as a new ticket</li>
+<li><strong>Work-order board:</strong> a queue across runs with priorities and limits on work in progress</li>
+<li><strong>Line evals:</strong> replay past work orders against a changed line to catch regressions</li>
+<li><strong>Learning loop:</strong> a retro after each run that proposes improvements to the line</li>
+<li><strong>Replay and fork:</strong> rerun from any station with a different input or line version</li>
+<li><strong>Visual editor:</strong> a graph view for building and editing lines</li>
+<li><strong>Line generator:</strong> describe your process in words and get a draft line</li>
+<li><strong>Analytics:</strong> lead time, rework rate and cost per deliverable, by team and line</li>
+<li><strong>Chat and mobile approvals:</strong> approve gates from Slack, Teams or a phone</li>
+<li><strong>Artifact previews:</strong> rendered documents, screenshots and preview links</li>
+<li><strong>Self-tuning routing:</strong> adjust the role mapping from telemetry</li>
+<li><strong>Model bake-off:</strong> replay a recorded run on a different model and compare</li>
+<li><strong>Sealed tests:</strong> the builder cannot see the acceptance tests it must pass</li>
+<li><strong>Generic protocol worker:</strong> any Agent Client Protocol agent becomes a worker without a custom adapter</li>
+<li><strong>Importers:</strong> bring in existing skills and spec-driven setups</li>
+<li><strong>Local models:</strong> for data that cannot leave the company</li>
+<li><strong>Self-hosting:</strong> air-gapped install, data residency and compliance exports</li>
+<li><strong>Chargeback:</strong> cost reporting per org</li>
+<li><strong>A/B lines:</strong> run two versions of a line side by side and compare outcomes</li>
+<li><strong>IDE extension:</strong> a fourth surface for engineers</li>
+</ul>
+
+<h2 id="checked">What has been checked</h2>
+<ul>
+  <li>The automated test suite of 36 tests passes. It covers line loading, the engine, routing, template sharing, policy, the command line and the chat connector's protocol.</li>
+  <li>Two real runs with Claude Code as the worker completed: one read-only, and one that wrote a file and passed a shell check.</li>
+  <li>The Gemini CLI, pi and OpenCode adapters were compared with each tool's help output, not run.</li>
+  <li>The Codex and Cursor adapters are unverified. Their flags can be corrected in config without changing code.</li>
+  <li>The in-harness skill and the chat connector have not been tried inside a live harness session or chat app.</li>
+</ul>
+
+<footer>assembly-line 0.1.0. Generated from the project's requirement list and source on 12 December 2026.</footer>
+</div>
+</body>
+</html>
