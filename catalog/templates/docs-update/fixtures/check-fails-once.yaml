@@ -1,0 +1,8 @@
+name: a failing docs check sends the pages back once
+request: Document the new --force flag of retry
+shell:
+  check: [2, 0]
+expect:
+  status: done
+  visits: { write: 2, check: 2, review.check: 1 }
+  artifacts: [outline.md, changes.md, review.md]

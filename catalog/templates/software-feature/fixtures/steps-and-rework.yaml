@@ -1,0 +1,32 @@
+name: plan steps are dispatched one by one; a failed check and a review send work back
+request: Add a health endpoint
+replies:
+  plan: |
+    Approach: add one route.
+
+    ```steps
+    - title: Add the /health route
+      role: implementer
+      detail: src/server.js
+    - title: Add a test for it
+      role: mechanical
+    - title: Mention it in the README
+      role: mechanical
+    ```
+  review.check:
+    - |
+      The README change is missing.
+
+      VERDICT: REVISE
+    - |
+      All criteria met.
+
+      VERDICT: APPROVE
+shell:
+  verify: [1, 0]
+expect:
+  status: done
+  steps: { build: 3 }
+  # build: once in steps, once after the failed check, once after the review
+  visits: { build: 3, verify: 3, review.check: 2 }
+  artifacts: [spec.md, plan.md, build-notes.md, review.md, delivery.md]

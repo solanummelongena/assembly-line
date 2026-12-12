@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Feedback, RunState, Station, Target } from './types.js';
+import YAML from 'yaml';
+import type { Feedback, RunState, Station, Step, Target } from './types.js';
 import { artifactPath, artifactsDir } from './store.js';
 import { exists, interpolate } from './util.js';
 
@@ -14,11 +15,63 @@ export function previousDir(run: RunState, stationId: string, attempt: number): 
   return path.join(artifactsDir(run), '.previous', `${stationId}-${attempt}`);
 }
 
+function globMatch(pattern: string, value: string): boolean {
+  const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i');
+  return re.test(value);
+}
+
+/**
+ * The station's instructions as worded for whoever is doing it. A variant keyed
+ * `model:<glob>` beats one keyed by harness, which beats one keyed by model family.
+ */
+export function instructionsFor(station: Station, target: Target, hostHarness?: string): string {
+  const base = station.instructions ?? '';
+  const variants = station.variants ?? {};
+  const harness = target.harness === 'host' ? hostHarness : target.harness;
+  const key =
+    Object.keys(variants).find((k) => k.startsWith('model:') && !!target.model && globMatch(k.slice(6), target.model)) ??
+    Object.keys(variants).find((k) => !!harness && k === harness) ??
+    Object.keys(variants).find((k) => !!target.family && k === target.family);
+  if (!key) return base;
+  const v = variants[key]!;
+  return `${v.instructions ?? base}${v.append_instructions ? `\n\n${v.append_instructions}` : ''}`.trim();
+}
+
+/** Read a step list: a whole YAML or JSON file, or a fenced `steps` block inside Markdown. */
+export function parseSteps(name: string, text: string): Step[] | undefined {
+  let source: string | undefined = text;
+  if (!/\.(ya?ml|json)$/i.test(name)) source = /```steps[^\n]*\n([\s\S]*?)```/.exec(text)?.[1];
+  if (!source) return undefined;
+  let data: unknown;
+  try {
+    data = YAML.parse(source);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(data) || data.length === 0) return undefined;
+  const steps: Step[] = [];
+  for (const item of data) {
+    if (typeof item === 'string') steps.push({ title: item });
+    else if (item && typeof item === 'object' && typeof (item as Step).title === 'string') {
+      const it = item as Step;
+      steps.push({ title: it.title, detail: typeof it.detail === 'string' ? it.detail : undefined, role: typeof it.role === 'string' ? it.role : undefined });
+    } else return undefined;
+  }
+  return steps;
+}
+
+export interface PacketExtras {
+  /** Set when this packet is for one step of an `each` station. */
+  step?: { index: number; total: number; step: Step };
+  /** Set when this reviewer is one of several judging the same work. */
+  reviewer?: { index: number; total: number };
+}
+
 /**
  * The work packet: everything one station needs, as plain Markdown.
  * It is the same text whether a headless harness, the host session or a person reads it.
  */
-export function buildPacket(run: RunState, station: Station, target: Target, attempt: number, feedback: Feedback[]): string {
+export function buildPacket(run: RunState, station: Station, target: Target, attempt: number, feedback: Feedback[], extras: PacketExtras = {}): string {
   const workspace = station.workspace ?? 'read';
   const lines: string[] = [];
   lines.push(`# Work packet: ${station.name ?? station.id}`);
@@ -32,14 +85,25 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
   lines.push('');
   lines.push('## Your task');
   lines.push('');
-  lines.push(interpolate(station.instructions ?? '', run.params, run.request).trim());
+  lines.push(interpolate(instructionsFor(station, target, run.options.hostHarness), run.params, run.request).trim());
   lines.push('');
+  if (extras.step) {
+    const { index, total, step } = extras.step;
+    lines.push(`### Your step: ${index} of ${total}`);
+    lines.push('');
+    lines.push(`**${step.title.trim()}**`);
+    if (step.detail) lines.push('', step.detail.trim());
+    lines.push('', 'The work is split into steps. Earlier steps are already done and later ones follow. Do this step only.');
+    lines.push('');
+  }
 
-  if (station.inputs?.length) {
+  const inputs = [...(station.inputs ?? [])];
+  if (station.each && !inputs.includes(station.each)) inputs.push(station.each);
+  if (inputs.length) {
     lines.push('## Inputs');
     lines.push('');
     lines.push('Read these files before you start:');
-    for (const name of station.inputs) lines.push(`- \`${name}\`: ${artifactPath(run, name)}`);
+    for (const name of inputs) lines.push(`- \`${name}\`: ${artifactPath(run, name)}`);
     lines.push('');
   }
 
@@ -63,7 +127,9 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
   lines.push('## Outputs');
   lines.push('');
   const outputs = station.outputs ?? [];
-  if (outputs.length === 0) {
+  if (extras.step) {
+    lines.push('Finish with a short note of what you changed in this step. Do not write any report file; the notes from all steps are collected for you.');
+  } else if (outputs.length === 0) {
     lines.push('This station produces no files. Finish with a short summary of what you did.');
   } else if (capturesReply(station, target)) {
     lines.push(`Reply with the complete content of \`${outputs[0]}\` as your final message, and nothing else. Do not write it to a file; it is saved for you.`);
@@ -82,6 +148,9 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
     lines.push('- You are judging work, not doing it. Do not fix what you find; report it.');
     lines.push('- End your output with a line that is exactly `VERDICT: APPROVE` or `VERDICT: REVISE`.');
     lines.push('- Use REVISE only for problems that must be fixed, and list each one so it can be acted on.');
+  }
+  if (extras.reviewer) {
+    lines.push(`- You are reviewer ${extras.reviewer.index} of ${extras.reviewer.total}. Judge on your own; you will not see the others' reviews.`);
   }
   if (station.independent && target.independence === 'same-session') {
     lines.push('- This judgement must be independent of the session that did the work. If you can start a sub-agent with a fresh context, have it do this station from this packet alone.');

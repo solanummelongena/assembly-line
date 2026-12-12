@@ -115,7 +115,7 @@ test('unknown station fields, circular extends and version pins are caught', () 
   localLine(sb, 'x', 'extends: local:y\n');
   localLine(sb, 'y', 'extends: local:x\n');
   assert.throws(() => resolveLine('x', p.ctx), /in a circle: local:x -> local:y -> local:x/);
-  assert.equal(resolveLine('starter/software-feature@1.0.0', p.ctx).version, '1.0.0');
+  assert.equal(resolveLine('starter/software-feature@1.1.0', p.ctx).version, '1.1.0');
   assert.throws(() => resolveLine('starter/software-feature@9.9.9', p.ctx), /asks for version 9.9.9/);
   assert.throws(() => resolveLine('nope', p.ctx), /No line or template named "nope"/);
 });

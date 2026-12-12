@@ -1,0 +1,7 @@
+name: the line carries on through writing and opening the pull request
+request: Add a health endpoint
+auto: true
+expect:
+  status: done
+  order: [spec, plan, build, verify, review.check, deliver, pr-text, open-pr]
+  artifacts: [pr.md]

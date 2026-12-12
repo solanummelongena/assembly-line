@@ -85,6 +85,9 @@ function stationLine(st: Station): string {
   const flags = [
     st.workspace === 'write' ? 'writes project' : '',
     st.verdict ? 'verdict' : '',
+    (st.reviewers ?? 1) > 1 ? `${st.reviewers} reviewers (${st.pass ?? 'all'} must approve)` : '',
+    st.each ? `one dispatch per step in ${st.each}` : '',
+    st.variants ? `variants: ${Object.keys(st.variants).join(', ')}` : '',
     st.independent ? 'independent' : '',
     st.gate ? `gate:${st.gate}` : '',
     st.on_fail ? `on fail -> ${st.on_fail.goto}` : '',
@@ -114,7 +117,10 @@ export function describeLine(line: ResolvedLine): string {
   out.push('', 'Stations:');
   for (const st of instantiate(line, {}, true).stations) {
     out.push(`  ${stationLine(st)}`);
-    if (st.kind === 'shell') out.push(`  ${' '.repeat(22)} $ ${st.run}`);
+    if (st.kind === 'shell') {
+      const cmd = (st.run ?? '').trim().split('\n');
+      out.push(`  ${' '.repeat(22)} $ ${cmd[0]}${cmd.length > 1 ? `  (+${cmd.length - 1} more lines)` : ''}`);
+    }
   }
   return out.join('\n');
 }
@@ -155,8 +161,15 @@ export function describeRun(run: RunState): string {
     const ss = run.stations[st.id];
     const current = i === run.cursor && run.status !== 'done';
     const mark = ss?.status === 'done' ? '[x]' : ss?.status === 'failed' ? '[!]' : current ? '[>]' : '[ ]';
-    const who = ss?.target ? `${ss.target.harness}${ss.target.model ? ` (${ss.target.model})` : ''}` : st.kind === 'agent' ? '' : st.kind;
-    const extra = [ss && ss.attempts > 1 ? `${ss.attempts} attempts` : '', ss?.target?.independence ?? ''].filter(Boolean).join(', ');
+    const name = (t: { harness: string; model?: string }) => `${t.harness}${t.model ? ` (${t.model})` : ''}`;
+    const all = ss?.targets?.length ? ss.targets : ss?.target ? [ss.target] : [];
+    const who = all.length ? [...new Set(all.map(name))].join(' + ') : st.kind === 'agent' ? '' : st.kind;
+    const extra = [
+      (st.reviewers ?? 1) > 1 && ss?.targets ? `${ss.targets.length} reviewers` : '',
+      ss?.stepsDone ? `${ss.stepsDone} step(s) done` : '',
+      ss && ss.attempts > 1 ? `${ss.attempts} attempts` : '',
+      ss?.target?.independence ?? '',
+    ].filter(Boolean).join(', ');
     out.push(`  ${mark} ${st.id.padEnd(22)} ${who}${extra ? `  ${extra}` : ''}`.trimEnd());
   });
   out.push('');
@@ -278,6 +291,8 @@ export function publishTemplate(
       const body = raw.replace(/^name:.*\n/m, '').replace(opts.version ? /^version:.*\n/m : /$^/, '');
       writeFile(path.join(dir, 'line.yaml'), header + body);
     }
+    const fixtures = path.join(project.dir, '.assembly-line', 'fixtures', lineName);
+    if (exists(fixtures)) fs.cpSync(fixtures, path.join(dir, 'fixtures'), { recursive: true });
     // Others load it from the catalog, not from this project, so check it resolves from there.
     instantiate(resolveLine(ref, project.ctx), {}, true);
   } catch (e) {

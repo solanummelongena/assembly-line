@@ -46,6 +46,20 @@ Next: Waiting for sign-off on "spec". Review: .../artifacts/spec.md.
 `asm approve` moves it on. `asm status`, `asm log`, `asm retry` and `asm cancel` do what
 they say. To try it without any agent installed, add `--harness mock`.
 
+The starter catalog that ships with `asm`:
+
+| Template | For | What it does |
+|---|---|---|
+| `starter/software-feature` | engineering | spec, plan, build step by step, run the checks, independent review, delivery note |
+| `starter/software-feature-pr` | engineering | the same, then commit, push and open a pull request after a required sign-off |
+| `starter/docs-update` | docs, engineering, support | outline, edit the pages, docs check, independent review |
+| `starter/design-spec` | design, product | problem, three options, design spec, independent review, owner sign-off |
+| `starter/product-brief` | product, design, marketing | frame, research, brief, independent review, owner sign-off |
+| `starter/data-analysis` | data, finance, operations | question, analysis, independent recheck of the numbers, report |
+| `starter/ops-runbook` | operations, SRE, IT | scope, runbook, two independent reviewers, owner sign-off |
+| `starter/support-reply` | support, customer success | case notes, draft reply, independent check, a person approves sending |
+| `starter/independent-review` | any | building block: a reviewer who did not do the work judges it |
+
 ## Three ways to use it
 
 | Where you work | How |
@@ -85,10 +99,97 @@ stations:
 Station fields: `id`, `name`, `kind` (`agent`, `shell`, `human`, `line`), `role`,
 `instructions` or `prompt` (a Markdown file), `inputs`, `outputs`, `workspace`, `run`,
 `line` + `with`, `gate` (`approval`, `required-approval`), `verdict`, `independent`,
-`on_fail`, `timeout_minutes`, `locked`.
+`on_fail`, `timeout_minutes`, `locked`, `reviewers` + `pass`, `each`, `variants`.
 
 `asm line show <line>` prints the resolved stations; `asm line validate` checks every line
 in the project, including that each input is produced by an earlier station.
+
+### Several reviewers
+
+```yaml
+  - id: review
+    role: reviewer
+    verdict: true
+    independent: true
+    reviewers: 3          # three separate reviews, run at the same time
+    pass: majority        # all (default) | majority | any
+    outputs: [review.md]
+    on_fail: { goto: build }
+```
+
+Each reviewer gets the same packet and cannot see the others. Where routing gives the
+reviewer role more than one usable harness, the reviewers are spread across them. The
+individual reviews and the tally are combined into the station's output.
+When a session is driving the run itself (`--host`), it does a single review.
+
+### One dispatch per plan step
+
+```yaml
+  - id: build
+    workspace: write
+    inputs: [spec.md, plan.md]
+    outputs: [build-notes.md]
+    each: plan.md         # an earlier artifact that holds a step list
+```
+
+The step list is a fenced block in the plan (or a whole YAML or JSON file):
+
+````markdown
+```steps
+- title: Add the export endpoint
+  role: implementer
+  detail: src/reports/export.ts
+- title: Rename the old route
+  role: mechanical
+```
+````
+
+The station is then run once per step, in order, and each step is routed by its own
+`role`. That is how a strong model can plan while routine steps go to a cheaper one: give
+`mechanical` a fast model in your routing. Notes from the steps are collected into the
+station's output. If a run stops part way, `asm retry` carries on at the step that
+failed. Work that a check or reviewer sends back is fixed in a single dispatch with the
+feedback. With no step list in the artifact, or when a session is driving the run itself
+(`--host`), the station runs once as usual.
+
+### Different wording per model
+
+```yaml
+  - id: plan
+    role: planner
+    prompt: prompts/plan.md
+    variants:
+      openai:        { prompt: prompts/plan.openai.md }      # a model family
+      gemini:        { append_instructions: "Keep it under two pages." }   # a harness
+      "model:*haiku*": { instructions: "Plan in five bullets." }           # a model name
+```
+
+The most specific match wins: model, then harness, then family. Stations with no matching
+variant use their normal instructions.
+
+### Testing a line
+
+A fixture runs a line with scripted stations instead of models, so you can check its
+gates and rework loops in a second, for free, before anyone relies on it.
+
+```yaml
+# .assembly-line/fixtures/docs-fix/sent-back-once.yaml
+request: Fix the install steps
+replies:                       # what an agent station says, by visit (the last repeats)
+  review.check: ["Step 2 is wrong.\n\nVERDICT: REVISE", "VERDICT: APPROVE"]
+shell: { links: [1, 0] }       # exit codes of a shell station, by visit
+gates: { publish: approve }    # approve (default) or reject
+expect:
+  status: done
+  visits: { fix: 3, review.check: 2 }
+  artifacts: [review.md]
+```
+
+`asm line test` runs every fixture in the project; `asm line test <line>` runs one line's;
+`asm line test --catalog <name>` runs a whole catalog's, which is what a catalog's CI
+should do. A template keeps its fixtures in `templates/<name>/fixtures/`, and
+`asm template publish` copies a line's fixtures along with it. `expect` can also check
+`order` (stations in the order they started), `steps` and the text of a `failure`.
 
 ## Templates: share, customise, lock
 
@@ -160,6 +261,25 @@ enforce:
 `asm doctor` shows which layers are in effect, what is locked, and any setting that
 tried to override a locked one.
 
+### Hooks
+
+Shell commands that run around stations, set in any settings layer (so an org can
+enforce them from its catalog):
+
+```yaml
+hooks:
+  before_station: ["./scripts/change-freeze-check.sh"]   # non-zero exit stops the run
+  after_station:  ["./scripts/record.sh"]
+  on_gate:        ["./scripts/notify.sh \"$ASM_LINE is waiting at $ASM_STATION\""]
+  on_finish:      ["./scripts/notify.sh \"$ASM_LINE ended: $ASM_STATUS\""]
+```
+
+Each command gets `ASM_EVENT`, `ASM_RUN_ID`, `ASM_LINE`, `ASM_STATION`, `ASM_STATUS`,
+`ASM_ARTIFACTS` and `ASM_PROJECT`, runs in the project folder and is stopped after a
+minute. Only `before_station` can stop a run; failures of the others are recorded in the
+run's log. Hooks are ordinary shell commands with your permissions, exactly like shell
+stations, so add a catalog only from a source you trust.
+
 ## Models and harnesses
 
 Stations name a **role**; config decides who does it. Nothing in a line names a model, so
@@ -188,6 +308,16 @@ harnesses:
   stations wait for whoever is driving the run.
 - **Checks decide.** Shell stations pass or fail on their exit code; model review sits on
   top of them, not instead of them.
+- **Failover.** If a harness errors or is rate limited, the station goes to the next
+  candidate: the route's `fallback` list, or with `harness: auto` every other installed,
+  allowed harness in `prefer` order. If every candidate is rate limited the run can wait
+  and try again (`limits: { rate_limit_retries: 3, rate_limit_wait_minutes: 10 }`; off by
+  default). A harness that ran out of time is not failed over. The run records who
+  actually did the work.
+
+`asm stats` reads the run history and reports, per line, how runs ended and how long they
+took, and per harness and model: calls, failures, rate limits, average time, how often
+its work was sent back, and how its reviews split between approve and revise.
 
 Supported harnesses, and how each adapter was checked:
 
@@ -234,10 +364,11 @@ harnesses:
   machine that runs `asm`, so a determined person can bypass it locally.
 - Parallel stations, scheduled and event-triggered runs.
 - Cloud agents as workers (Cursor Cloud, Codex cloud).
-- Cost tracking and budgets. Durations and the harness and model used are recorded;
-  token cost is not.
-- Automatic failover when a harness hits a rate limit mid-run. The run stops with the
-  reason and `asm retry` resumes it.
+- Cost tracking and budgets. `asm stats` reports time and pass rates per model; token
+  cost is not recorded.
+- A pull request integration beyond the `software-feature-pr` template, which commits,
+  pushes and calls `gh pr create` after a required sign-off. Nothing watches the pull
+  request afterwards.
 
 ## Development
 

@@ -9,10 +9,12 @@ import {
 import { checkName, initCatalog, isGitSource, listTemplates, removeClone, updateCatalog } from './catalog.js';
 import { editCatalogEntries, repoConfigFile, userConfigFile } from './config.js';
 import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun } from './engine.js';
+import { testLines } from './fixture.js';
 import { findBinary, harnessSpecs, isAllowed } from './harness.js';
 import { installFrontDoor, installTargets } from './install.js';
 import { instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
 import { serveMcp } from './mcp.js';
+import { collectStats, describeStats } from './stats.js';
 import { listRunIds, loadRun, packetPath } from './store.js';
 import type { RunState } from './types.js';
 import { UserError, exists, findProjectDir, whoami, writeFile } from './util.js';
@@ -28,6 +30,8 @@ Lines and templates
   asm line list                       everything you can run here
   asm line show <line>                stations and parameters of a line
   asm line validate [<line>]          check one line, or all of this project's lines
+  asm line test [<line>] [--catalog <name>]
+                                      run a line's fixtures: scripted stations, no models
   asm template list [--audience <a>]  templates shared through catalogs
   asm template use <ref> [--as <name>] [--fork] [--param k=v]
                                       add a template to this project: linked by default
@@ -50,8 +54,10 @@ Runs
   asm reject [<run>] --feedback "..." send the work back with what should change
   asm station show [<run>]            the work packet for the waiting station
   asm station done [<run>] [--output name=file] [--verdict approve|revise]
-  asm retry [<run>] [--from <station>]
+  asm retry [<run>] [--from <station>] [--force]
+                                      pick up a failed or cancelled run (--force: one stuck as running)
   asm cancel [<run>]
+  asm stats [--line <name>]           how runs ended, and time and pass rate per model
 
 Other
   asm mcp [--project <dir>]           serve these commands to chat apps over MCP
@@ -64,6 +70,7 @@ const OPTIONS = {
   all: { type: 'boolean' },
   auto: { type: 'boolean' },
   fork: { type: 'boolean' },
+  force: { type: 'boolean' },
   flatten: { type: 'boolean' },
   mcp: { type: 'boolean' },
   repo: { type: 'boolean' },
@@ -79,6 +86,7 @@ const OPTIONS = {
   from: { type: 'string' },
   as: { type: 'string' },
   catalog: { type: 'string' },
+  line: { type: 'string' },
   release: { type: 'string' },
   ref: { type: 'string' },
   name: { type: 'string' },
@@ -133,6 +141,14 @@ function cmdInit(project: Project, flags: Flags): void {
         '#   independence: prefer-cross-family   # reviewers from another lab when one is installed',
         '',
         '# autonomy: auto   # skip ordinary approval gates (required ones still stop)',
+        '',
+        '# When every harness is rate limited, wait and try again instead of failing:',
+        '# limits: { rate_limit_retries: 3, rate_limit_wait_minutes: 10 }',
+        '',
+        '# Shell commands run around stations. A failing before_station hook stops the run.',
+        '# hooks:',
+        '#   on_gate:   ["./scripts/notify.sh \\"$ASM_LINE is waiting at $ASM_STATION\\""]',
+        '#   on_finish: ["./scripts/notify.sh \\"$ASM_LINE ended: $ASM_STATUS\\""]',
         '',
       ].join('\n'),
     );
@@ -195,6 +211,13 @@ function cmdDoctor(project: Project, flags: Flags): void {
   }
   print(`\nRouting: default ${JSON.stringify(cfg.routing.default)}, independence ${cfg.routing.independence}`);
   for (const [role, r] of Object.entries(cfg.routing.roles)) print(`  ${role.padEnd(12)} ${JSON.stringify(r)}`);
+  print(`\nLimits: ${cfg.limits.max_attempts} attempts per station, ${cfg.limits.station_timeout_minutes} minute timeout, ` +
+    (cfg.limits.rate_limit_retries ? `wait ${cfg.limits.rate_limit_wait_minutes} minute(s) up to ${cfg.limits.rate_limit_retries} time(s) when rate limited` : 'no waiting when rate limited'));
+  const hooks = Object.entries(cfg.hooks ?? {}).filter(([, cmds]) => cmds?.length);
+  if (hooks.length) {
+    print('\nHooks (shell commands this project runs around stations):');
+    for (const [event, cmds] of hooks) for (const c of cmds!) print(`  ${event.padEnd(15)} ${c}`);
+  }
 }
 
 function cmdCatalog(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
@@ -258,7 +281,7 @@ function cmdCatalog(project: Project, sub: string | undefined, args: string[], f
   }
 }
 
-function cmdTemplate(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+function cmdTemplate(project: Project, sub: string | undefined, args: string[], flags: Flags): void | Promise<void> {
   switch (sub) {
     case undefined:
     case 'list': {
@@ -301,7 +324,7 @@ function cmdTemplate(project: Project, sub: string | undefined, args: string[], 
   }
 }
 
-function cmdLine(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+async function cmdLine(project: Project, sub: string | undefined, args: string[], flags: Flags): Promise<void> {
   switch (sub) {
     case undefined:
     case 'list': {
@@ -338,6 +361,22 @@ function cmdLine(project: Project, sub: string | undefined, args: string[], flag
         }
       }
       if (bad) process.exitCode = 1;
+      return;
+    }
+    case 'test': {
+      const results = await testLines(project, args, { catalog: flags.catalog });
+      if (flags.json) print(JSON.stringify(results, null, 2));
+      else if (results.length === 0) {
+        print(`No fixtures found. Add one under .assembly-line/fixtures/<line>/, or name a line: asm line test <line>.`);
+      } else {
+        for (const r of results) {
+          print(`${r.ok ? 'ok   ' : 'FAIL '} ${r.line}: ${r.fixture}`);
+          for (const p of r.problems) print(`       ${p}`);
+        }
+        const bad = results.filter((r) => !r.ok).length;
+        print(`\n${results.length - bad} of ${results.length} fixture(s) passed.`);
+      }
+      if (results.some((r) => !r.ok)) process.exitCode = 1;
       return;
     }
     default:
@@ -443,13 +482,17 @@ async function main(): Promise<void> {
     }
     case 'retry': {
       const run = runOf(rest[0]);
-      await retry(run, depsFor(project, run, say(flags)), flags.from);
+      await retry(run, depsFor(project, run, say(flags)), { from: flags.from, force: flags.force });
       return report(run, flags);
     }
     case 'cancel': {
       const run = runOf(rest[0]);
-      cancel(run, depsFor(project, run));
+      await cancel(run, depsFor(project, run));
       return report(run, flags);
+    }
+    case 'stats': {
+      const stats = collectStats(project, { line: flags.line });
+      return print(flags.json ? JSON.stringify(stats, null, 2) : describeStats(stats));
     }
     default:
       throw new UserError(`Unknown command "${cmd}". See "asm --help".`);

@@ -1,0 +1,8 @@
+name: the run stops when the checks never pass
+request: Add a health endpoint
+shell:
+  verify: 1
+expect:
+  status: failed
+  failure: did not pass after 3 attempt(s)
+  visits: { build: 3 }

@@ -1,0 +1,73 @@
+name: ops-runbook
+version: "1.0.0"
+description: Write an operational runbook for a procedure or incident type, judged by two reviewers and signed off by the owner.
+audience: [operations, sre, it]
+params:
+  systems:
+    description: Where to read about the systems involved (configs, dashboards exported to files, earlier runbooks, incident notes).
+    default: the files in this project
+  audience_level:
+    description: Who will follow the runbook, and what they can be assumed to know.
+    default: an on-call engineer who did not build the system
+stations:
+  - id: scope
+    name: Scope the procedure
+    role: planner
+    workspace: read
+    outputs: [scope.md]
+    gate: approval
+    instructions: |
+      Define the procedure the request asks for. Read about the systems in {{params.systems}}.
+
+      Write `scope.md` with: when this runbook applies and when it does not (the signals that
+      tell the reader they are in the right place); what the procedure must achieve; what it
+      must never do (data loss, customer impact, irreversible steps without confirmation); the
+      access and tools it needs; and a numbered list of checks a finished runbook must pass,
+      including "a step that changes something is followed by a way to confirm it worked" and
+      "every step that cannot be undone says so before the reader takes it".
+  - id: draft
+    name: Draft the runbook
+    role: writer
+    workspace: read
+    inputs: [scope.md]
+    outputs: [runbook.md]
+    instructions: |
+      Write the runbook for {{params.audience_level}}, from `scope.md` and {{params.systems}}.
+
+      Order: how to tell this is the right runbook; what to check before touching anything;
+      numbered steps with the exact command or click for each, the output to expect, and what
+      to do if the output differs; how to roll back from each point; who to escalate to and
+      when; what to record afterwards. Use real names from the project for hosts, services and
+      commands. Where you do not know a value, write `UNKNOWN:` and what is needed, never a
+      plausible guess. Mark every irreversible step with a warning before it.
+  - id: review
+    name: Two independent reviews
+    role: reviewer
+    independent: true
+    verdict: true
+    # Two reviewers judge separately and both must approve. If your routing gives the
+    # reviewer role more than one harness, they are spread across them.
+    reviewers: 2
+    pass: all
+    workspace: read
+    inputs: [scope.md, runbook.md]
+    outputs: [review.md]
+    on_fail: { goto: draft, max_attempts: 3 }
+    instructions: |
+      Judge `runbook.md` against the numbered checks in `scope.md`. You did not write it.
+
+      Walk through the runbook as the person on call at a bad hour: could you follow each step
+      without asking anyone? Check commands and names against {{params.systems}} where you can.
+      Look hardest at steps that change or delete something: is there a check before, a
+      confirmation after, and a way back? Flag every `UNKNOWN:` and every value that looks
+      guessed.
+
+      Report: verdict in one sentence, must-fix items (each specific enough to act on), the
+      checks from the scope with whether each is met and the evidence, then suggestions.
+  - id: signoff
+    name: Service owner sign-off
+    kind: human
+    gate: required-approval
+    outputs: [signoff.md]
+    instructions: Read runbook.md and review.md. Approve only if you would let someone follow this in production. Nothing is run against real systems by this line.
+    on_fail: { goto: draft, max_attempts: 3 }

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { LineDoc, ParamDecl, PatchOp, ResolvedLine, Station } from './types.js';
+import type { LineDoc, ParamDecl, PatchOp, ResolvedLine, Station, Variant } from './types.js';
 import { type Catalog, listTemplates } from './catalog.js';
 import { UserError, exists, interpolate, isObject, placeholders, readYaml } from './util.js';
 
@@ -26,8 +26,9 @@ const WORKSPACES = new Set(['none', 'read', 'write']);
 const GATES = new Set(['approval', 'required-approval']);
 const STATION_KEYS = new Set([
   'id', 'name', 'kind', 'role', 'instructions', 'prompt', 'inputs', 'outputs', 'workspace', 'run', 'line', 'with',
-  'gate', 'verdict', 'independent', 'on_fail', 'timeout_minutes', 'locked',
+  'gate', 'verdict', 'independent', 'on_fail', 'timeout_minutes', 'locked', 'variants', 'reviewers', 'pass', 'each',
 ]);
+const PASS_RULES = new Set(['all', 'majority', 'any']);
 
 export function localLinesDir(projectDir: string): string {
   return path.join(projectDir, '.assembly-line', 'lines');
@@ -120,8 +121,45 @@ function normalizeStation(raw: unknown, loc: Location): Station {
   st.kind = st.kind ?? (st.run !== undefined ? 'shell' : st.line !== undefined ? 'line' : 'agent');
   if (!KINDS.has(st.kind)) fail(where, `station "${id}" has unknown kind "${st.kind}"`);
   loadPrompt(st, loc);
+  loadVariants(st, loc);
   st.origin = loc.ref;
   return st;
+}
+
+/** Read the prompt files of a station's per-model variants. */
+function loadVariants(st: Partial<Station>, loc: Location): void {
+  if (st.variants === undefined) return;
+  if (!isObject(st.variants)) fail(loc.ref, `station "${st.id}": "variants" must map a model, harness or family to its wording`);
+  const out: Record<string, Variant> = {};
+  for (const [key, raw] of Object.entries(st.variants)) {
+    if (!isObject(raw)) fail(loc.ref, `station "${st.id}": variant "${key}" must be a mapping`);
+    for (const k of Object.keys(raw)) {
+      if (!['instructions', 'prompt', 'append_instructions'].includes(k)) fail(loc.ref, `station "${st.id}": variant "${key}" has an unknown field "${k}"`);
+    }
+    const v: Partial<Station> = { id: `${st.id} (variant ${key})`, instructions: raw.instructions as string | undefined, prompt: raw.prompt as string | undefined };
+    loadPrompt(v, loc);
+    out[key] = { instructions: v.instructions, append_instructions: raw.append_instructions as string | undefined };
+  }
+  st.variants = out;
+}
+
+/** Apply `fn` to every piece of a station's text that may hold `{{params.x}}`. */
+function mapText(st: Station, fn: (text: string) => string): void {
+  if (st.instructions) st.instructions = fn(st.instructions);
+  if (st.run) st.run = fn(st.run);
+  if (st.each) st.each = fn(st.each);
+  if (st.inputs) st.inputs = st.inputs.map(fn);
+  if (st.outputs) st.outputs = st.outputs.map(fn);
+  for (const v of Object.values(st.variants ?? {})) {
+    if (v.instructions) v.instructions = fn(v.instructions);
+    if (v.append_instructions) v.append_instructions = fn(v.append_instructions);
+  }
+}
+
+function textsOf(st: Station): string[] {
+  const out: string[] = [];
+  mapText(structuredClone(st), (t) => (out.push(t), t));
+  return out;
 }
 
 function loadPrompt(st: Partial<Station>, loc: Location): void {
@@ -182,6 +220,7 @@ function applyPatch(stations: Station[], ops: PatchOp[], loc: Location): Station
       const cur = { ...out[idxs[0]!]! };
       if (patch.prompt !== undefined || patch.instructions !== undefined) delete cur.instructions;
       loadPrompt(Object.assign(patch, { id }), loc);
+      loadVariants(patch, loc);
       delete (patch as { id?: string }).id;
       Object.assign(cur, patch);
       if (append_instructions) cur.instructions = `${cur.instructions ?? ''}\n\n${append_instructions}`.trim();
@@ -212,10 +251,7 @@ function flatten(stations: Station[], ctx: LineContext, loc: Location, stack: st
     sub.stations.forEach((child, i) => {
       const c: Station = structuredClone(child);
       c.id = `${st.id}.${child.id}`;
-      if (c.instructions) c.instructions = interpolate(c.instructions, values);
-      if (c.run) c.run = interpolate(c.run, values);
-      if (c.inputs) c.inputs = c.inputs.map((x) => interpolate(x, values));
-      if (c.outputs) c.outputs = c.outputs.map((x) => interpolate(x, values));
+      mapText(c, (x) => interpolate(x, values));
       if (c.on_fail && ids.has(c.on_fail.goto)) c.on_fail = { ...c.on_fail, goto: `${st.id}.${c.on_fail.goto}` };
       else if (!c.on_fail && st.on_fail) c.on_fail = st.on_fail;
       if (st.locked) {
@@ -316,9 +352,7 @@ export function instantiate(line: ResolvedLine, given: Record<string, string> = 
   const params = { ...defaultsOf(line.params), ...line.values, ...given };
   const used = new Set<string>();
   for (const st of line.stations) {
-    for (const text of [st.instructions, st.run, ...(st.inputs ?? []), ...(st.outputs ?? [])]) {
-      if (text) placeholders(text).forEach((p) => used.add(p));
-    }
+    for (const text of textsOf(st)) placeholders(text).forEach((p) => used.add(p));
   }
   const missing = [...new Set([...used, ...Object.keys(line.params).filter((k) => line.params[k]?.required)])].filter(
     (k) => params[k] === undefined,
@@ -331,10 +365,7 @@ export function instantiate(line: ResolvedLine, given: Record<string, string> = 
   }
   const stations = line.stations.map((st) => {
     const c: Station = structuredClone(st);
-    if (c.instructions) c.instructions = interpolate(c.instructions, params);
-    if (c.run) c.run = interpolate(c.run, params);
-    if (c.inputs) c.inputs = c.inputs.map((x) => interpolate(x, params));
-    if (c.outputs) c.outputs = c.outputs.map((x) => interpolate(x, params));
+    mapText(c, (x) => interpolate(x, params));
     return c;
   });
   const errors = validateStations(stations);
@@ -365,6 +396,20 @@ export function validateStations(stations: Station[]): string[] {
       errors.push(`${at} has kind "${st.kind}", which cannot run`);
     }
     if (st.verdict && st.kind !== 'agent') errors.push(`${at}: only agent stations give a verdict`);
+    if (st.variants !== undefined && st.kind !== 'agent') errors.push(`${at}: only agent stations have variants`);
+    if (st.reviewers !== undefined) {
+      if (!Number.isInteger(st.reviewers) || st.reviewers < 1 || st.reviewers > 9) errors.push(`${at}: "reviewers" must be a whole number from 1 to 9`);
+      else if (st.reviewers > 1) {
+        if (!st.verdict) errors.push(`${at}: several reviewers only make sense on a station that gives a verdict`);
+        if ((st.outputs?.length ?? 0) !== 1 || st.workspace === 'write') errors.push(`${at}: a station with several reviewers needs exactly one output and must not write to the project`);
+      }
+    }
+    if (st.pass !== undefined && !PASS_RULES.has(st.pass)) errors.push(`${at}: "pass" must be all, majority or any`);
+    if (st.each !== undefined) {
+      if (st.kind !== 'agent' || st.verdict) errors.push(`${at}: "each" belongs on an agent station that does work, not one that judges`);
+      if ((st.outputs?.length ?? 0) > 1) errors.push(`${at}: a station with "each" can have at most one output`);
+      if (typeof st.each !== 'string' || !produced.has(st.each)) errors.push(`${at} takes its steps from "${st.each}", but no earlier station produces it`);
+    }
     if (st.workspace !== undefined && !WORKSPACES.has(st.workspace)) errors.push(`${at}: workspace must be none, read or write`);
     if (st.gate !== undefined && !GATES.has(st.gate)) errors.push(`${at}: gate must be approval or required-approval`);
     for (const list of [st.inputs, st.outputs]) {

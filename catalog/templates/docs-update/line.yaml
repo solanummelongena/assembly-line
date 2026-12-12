@@ -1,0 +1,58 @@
+name: docs-update
+version: "1.0.0"
+description: Update documentation in this project so it matches how things work now, checked and independently reviewed.
+audience: [docs, engineering, support]
+params:
+  docs_path:
+    description: Where the documentation lives in this project.
+    default: docs/
+  check_command:
+    description: Command that must pass after the edit (a docs build or link check). The default checks nothing.
+    default: "true"
+  style:
+    description: Style guide to follow, as a path in this project or a short description.
+    default: plain language, second person, present tense, short sentences
+stations:
+  - id: outline
+    name: Decide what changes
+    role: planner
+    workspace: read
+    outputs: [outline.md]
+    gate: approval
+    instructions: |
+      Work out what the documentation under `{{params.docs_path}}` must say to satisfy the request.
+
+      Read the current pages and, where the request is about behaviour, the code or
+      configuration that defines it. Do not rely on what the docs already claim.
+
+      Write `outline.md` with: who reads these pages and what they come to do; each page to
+      change or add, with what changes and why; facts you verified and where (file and line, or
+      a command and its output); facts you could not verify; and a numbered list of what the
+      finished pages must let a reader do.
+  - id: write
+    name: Edit the pages
+    role: writer
+    workspace: write
+    inputs: [outline.md]
+    outputs: [changes.md]
+    instructions: |
+      Make the documentation changes that `outline.md` lists, under `{{params.docs_path}}`.
+      Style: {{params.style}}.
+
+      Change only documentation. Every command, option, path and value you write must be
+      checked against the project as it is now; run commands where you can. Keep the existing
+      structure and voice of each page. Run `{{params.check_command}}` and fix what it reports.
+
+      Write `changes.md`: each page you changed with one line on what changed, anything in the
+      outline you did not do and why, and anything you found that is wrong but out of scope.
+  - id: check
+    name: Run the docs check
+    run: "{{params.check_command}}"
+    on_fail: { goto: write, max_attempts: 3 }
+  - id: review
+    line: independent-review
+    with:
+      criteria: outline.md
+      work: changes.md
+      subject: the documentation changes in the working tree (use `git diff` to see them), trying the steps as a new reader would
+    on_fail: { goto: write, max_attempts: 3 }

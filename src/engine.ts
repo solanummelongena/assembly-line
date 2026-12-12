@@ -1,13 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import type { Config, HarnessSpec, ResolvedLine, RunState, Station, StationState, Target } from './types.js';
+import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunState, Station, StationState, Step, Target } from './types.js';
 import { type Invoker } from './harness.js';
 import { instantiate, shellLogName } from './line.js';
-import { buildPacket, capturesReply, parseVerdict, previousDir } from './packet.js';
-import { resolveTarget } from './routing.js';
+import { type PacketExtras, buildPacket, capturesReply, parseSteps, parseVerdict, previousDir } from './packet.js';
+import { type RouteContext, resolveTargets } from './routing.js';
 import { artifactPath, artifactsDir, logEvent, newRunId, packetPath, saveRun } from './store.js';
 import { UserError, exists, nowIso, writeFile } from './util.js';
+
+export interface ShellOptions {
+  cwd: string;
+  env: Record<string, string>;
+  timeoutMs: number;
+}
+export type ShellRunner = (command: string, opts: ShellOptions) => Promise<{ code: number | null; output: string }>;
 
 export interface EngineDeps {
   cfg: Config;
@@ -18,6 +25,10 @@ export interface EngineDeps {
   actor: string;
   /** Progress lines for a person watching. */
   say?: (msg: string) => void;
+  /** Runs shell stations and hooks. Replaced in fixture tests. */
+  shell?: ShellRunner;
+  /** Waits between rate-limit retries. Replaced in tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface StartOptions {
@@ -86,16 +97,79 @@ function next(run: RunState): void {
   run.phase = 'work';
 }
 
+const HOOK_TIMEOUT_MS = 60000;
+
+const defaultShell: ShellRunner = (command, opts) =>
+  new Promise((resolve) => {
+    const child = spawn(command, {
+      shell: true,
+      cwd: opts.cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...opts.env },
+    });
+    let output = '';
+    const timer = setTimeout(() => {
+      const secs = Math.round(opts.timeoutMs / 1000);
+      output += `\n[stopped after ${secs >= 120 ? `${Math.round(secs / 60)} minutes` : `${secs} seconds`}]\n`;
+      child.kill('SIGKILL');
+    }, opts.timeoutMs);
+    child.stdout.on('data', (d: Buffer) => (output += d.toString()));
+    child.stderr.on('data', (d: Buffer) => (output += d.toString()));
+    child.on('error', (e) => (output += `\n[could not start: ${e.message}]\n`));
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, output });
+    });
+  });
+
+function shellEnv(run: RunState, st?: Station): Record<string, string> {
+  return {
+    ASM_RUN_ID: run.id,
+    ASM_ARTIFACTS: artifactsDir(run),
+    ASM_LINE: run.line.name,
+    ASM_PROJECT: run.projectDir,
+    ASM_STATUS: run.status,
+    ...(st ? { ASM_STATION: st.id } : {}),
+  };
+}
+
+/**
+ * Run the configured shell commands for an event. Returns the first failure, if any.
+ * Only a failing `before_station` hook stops a run; the caller decides.
+ */
+async function runHooks(run: RunState, deps: EngineDeps, event: HookEvent, st?: Station): Promise<string | undefined> {
+  const commands = deps.cfg.hooks?.[event] ?? [];
+  let failure: string | undefined;
+  for (const command of commands) {
+    const { code, output } = await (deps.shell ?? defaultShell)(command, {
+      cwd: run.projectDir,
+      env: { ...shellEnv(run, st), ASM_EVENT: event },
+      timeoutMs: HOOK_TIMEOUT_MS,
+    });
+    logEvent(run, { type: 'hook.ran', station: st?.id, data: { event, command, code } });
+    if (code !== 0) {
+      const tail = output.trim().split('\n').slice(-3).join(' ');
+      const msg = `${event} hook \`${command}\` failed with exit code ${code}${tail ? `: ${tail}` : ''}`;
+      deps.say?.(`    hook: ${msg}`);
+      failure ??= msg;
+      if (event === 'before_station') break;
+    }
+  }
+  return failure;
+}
+
 /** The station's own job is done; move to its gate, or on to the next station. */
-function finishWork(run: RunState, st: Station, deps: EngineDeps): void {
+async function finishWork(run: RunState, st: Station, deps: EngineDeps): Promise<void> {
   const ss = stateOf(run, st);
   ss.status = 'done';
   ss.endedAt = nowIso();
+  ss.stepsDone = undefined;
   delete run.feedback[st.id];
   logEvent(run, { type: 'station.done', station: st.id });
   deps.say?.(`  done: ${st.id}`);
   if (st.gate) run.phase = 'gate';
   else next(run);
+  await runHooks(run, deps, 'after_station', st);
 }
 
 /**
@@ -107,7 +181,11 @@ function sendBack(run: RunState, st: Station, deps: EngineDeps, text: string, go
   const ss = stateOf(run, st);
   ss.failures += 1;
   const max = st.on_fail?.max_attempts ?? deps.cfg.limits.max_attempts;
-  logEvent(run, { type: 'station.rejected', station: st.id, actor: from, data: { failures: ss.failures, goto: gotoId } });
+  const blamed = gotoId ? run.stations[gotoId]?.target : undefined;
+  logEvent(run, {
+    type: 'station.rejected', station: st.id, actor: from,
+    data: { failures: ss.failures, goto: gotoId, builder: blamed ? { harness: blamed.harness, model: blamed.model } : undefined },
+  });
   if (!gotoId) {
     failRun(run, deps, `"${st.id}" did not pass and the line names no station to send the work back to`, st);
     return;
@@ -125,6 +203,7 @@ function sendBack(run: RunState, st: Station, deps: EngineDeps, text: string, go
     const s = stateOf(run, run.line.stations[i]!);
     s.status = 'pending';
     s.endedAt = undefined;
+    s.stepsDone = undefined;
   }
   (run.feedback[gotoId] ??= []).push({ from, text });
   run.cursor = idx;
@@ -145,35 +224,20 @@ function builderOf(run: RunState): Target | undefined {
   return lastAgent;
 }
 
-function runShell(command: string, run: RunState, timeoutMs: number): Promise<{ code: number | null; output: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(command, {
-      shell: true,
-      cwd: run.projectDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ASM_RUN_ID: run.id, ASM_ARTIFACTS: artifactsDir(run) },
-    });
-    let output = '';
-    const timer = setTimeout(() => {
-      output += `\n[stopped after ${Math.round(timeoutMs / 60000)} minutes]\n`;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-    child.stdout.on('data', (d: Buffer) => (output += d.toString()));
-    child.stderr.on('data', (d: Buffer) => (output += d.toString()));
-    child.on('error', (e) => (output += `\n[could not start: ${e.message}]\n`));
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, output });
-    });
-  });
-}
-
-/** A stand-in harness for demos and tests. `ASM_MOCK_VERDICTS="review=REVISE,APPROVE"` scripts its verdicts. */
-function mockReply(st: Station, attempt: number): string {
+/**
+ * A stand-in harness for demos and tests. `ASM_MOCK_VERDICTS="review=REVISE,APPROVE"`
+ * scripts a station's verdicts by attempt; `review#2=REVISE` scripts one reviewer of several.
+ */
+function mockReply(st: Station, attempt: number, extras: PacketExtras): string {
+  if (extras.step) return `Mock work on step ${extras.step.index} of ${extras.step.total}: ${extras.step.step.title}\n`;
   let verdict = 'APPROVE';
+  const mine = extras.reviewer ? `${st.id}#${extras.reviewer.index}` : undefined;
+  let exact = false;
   for (const part of (process.env.ASM_MOCK_VERDICTS ?? '').split(';')) {
     const [id, seq] = part.split('=');
-    if (id === st.id && seq) verdict = seq.split(',')[attempt - 1] ?? 'APPROVE';
+    if (!seq || exact) continue;
+    if (id === st.id || id === mine) verdict = seq.split(',')[attempt - 1] ?? 'APPROVE';
+    if (id === mine) exact = true;
   }
   const body = `Mock output from station "${st.id}" (attempt ${attempt}).`;
   return st.verdict ? `${body}\n\nVERDICT: ${verdict}\n` : `${body}\n`;
@@ -201,72 +265,288 @@ function readVerdictSource(run: RunState, st: Station, reply: string): string {
 }
 
 /** Apply a verdict station's result: approve moves on, revise sends the work back. */
-function settle(run: RunState, st: Station, deps: EngineDeps, verdict: 'APPROVE' | 'REVISE' | undefined, text: string): void {
+async function settle(run: RunState, st: Station, deps: EngineDeps, verdict: 'APPROVE' | 'REVISE' | undefined, text: string): Promise<void> {
   if (!st.verdict || verdict === 'APPROVE') {
-    finishWork(run, st, deps);
+    await finishWork(run, st, deps);
     return;
   }
   sendBack(run, st, deps, text.trim() || 'The reviewer asked for changes but gave no details.', st.on_fail?.goto, st.id);
 }
 
+const RATE_LIMIT_RE = /rate.?limit|usage limit|limit reached|quota|too many requests|\b429\b|overloaded|out of credits|insufficient credit/i;
+
+function label(t: Target): string {
+  return `${t.harness}${t.model ? ` (${t.model})` : ''}`;
+}
+
+interface Dispatch {
+  /** Suffix for the packet file, e.g. `step-2`; empty for the station's main packet. */
+  tag?: string;
+  /** Role used for routing, recorded for the stats report. */
+  role: string;
+  extras?: PacketExtras;
+  feedback?: RunState['feedback'][string];
+}
+
+type DispatchResult = { ok: true; target: Target; reply: string; durationMs: number } | { ok: false; detail: string };
+
+/**
+ * Hand one piece of work to the first candidate that can finish it. A harness that
+ * errors or is rate limited is skipped for the next one; if every candidate was rate
+ * limited, wait and go round again as often as limits.rate_limit_retries allows.
+ * A harness that ran out of time is not failed over: the next one would likely do the same.
+ */
+async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates: Target[], d: Dispatch): Promise<DispatchResult> {
+  const ss = stateOf(run, st);
+  const workers = candidates.filter((t) => t.harness !== 'host');
+  const timeoutMs = (st.timeout_minutes ?? deps.cfg.limits.station_timeout_minutes) * 60000;
+  const rounds = 1 + Math.max(0, deps.cfg.limits.rate_limit_retries ?? 0);
+  let detail = 'no harness is available';
+  for (let round = 0; round < rounds; round++) {
+    let allLimited = workers.length > 0;
+    for (let i = 0; i < workers.length; i++) {
+      const target = workers[i]!;
+      const packet = buildPacket(run, st, target, ss.attempts, d.feedback ?? [], d.extras);
+      writeFile(packetPath(run, d.tag ? `${st.id}.${d.tag}` : st.id), packet);
+      const meta = {
+        harness: target.harness, model: target.model, family: target.family, role: d.role,
+        step: d.extras?.step?.index, reviewer: d.extras?.reviewer?.index, judging: st.verdict ? true : undefined,
+      };
+      if (target.harness === 'mock') {
+        logEvent(run, { type: 'harness.finished', station: st.id, data: { ...meta, ok: true, exitCode: 0, durationMs: 0 } });
+        return { ok: true, target, reply: mockReply(st, ss.attempts, d.extras ?? {}), durationMs: 0 };
+      }
+      const spec = deps.specs[target.harness]!;
+      const res = await deps.invoke({
+        harness: target.harness, spec, prompt: packet, cwd: run.projectDir,
+        workspace: st.workspace ?? 'read', model: target.model, timeoutMs,
+      });
+      if (res.ok) {
+        logEvent(run, { type: 'harness.finished', station: st.id, data: { ...meta, ok: true, exitCode: res.exitCode, durationMs: res.durationMs } });
+        return { ok: true, target, reply: res.stdout, durationMs: res.durationMs };
+      }
+      const timedOut = res.timedOut ?? /without finishing/.test(res.error ?? '');
+      const limited = !timedOut && RATE_LIMIT_RE.test(`${res.error ?? ''}\n${res.stderr}\n${res.stdout.slice(-2000)}`);
+      const reason = timedOut ? 'timeout' : limited ? 'rate-limit' : 'error';
+      logEvent(run, {
+        type: 'harness.finished', station: st.id,
+        data: { ...meta, ok: false, exitCode: res.exitCode, durationMs: res.durationMs, error: res.error, reason },
+      });
+      const why = res.error ?? (res.stderr.trim().split('\n').slice(-3).join(' ') || `exit code ${res.exitCode}`);
+      detail = `${spec.label ?? target.harness} could not finish station "${st.id}": ${why}`;
+      if (timedOut) return { ok: false, detail };
+      if (!limited) allLimited = false;
+      const nextUp = workers[i + 1];
+      if (nextUp) {
+        logEvent(run, { type: 'harness.failover', station: st.id, data: { from: label(target), to: label(nextUp), reason } });
+        deps.say?.(`    ${label(target)} ${limited ? 'is rate limited' : 'failed'}; trying ${label(nextUp)}`);
+      }
+    }
+    if (!allLimited || round === rounds - 1) break;
+    const minutes = deps.cfg.limits.rate_limit_wait_minutes ?? 5;
+    logEvent(run, { type: 'harness.waiting', station: st.id, data: { minutes, round: round + 1 } });
+    deps.say?.(`    every harness is rate limited; waiting ${minutes} minute(s) before trying again (${round + 1}/${rounds - 1})`);
+    await (deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(minutes * 60000);
+  }
+  return { ok: false, detail };
+}
+
+function stepsDir(run: RunState, st: Station): string {
+  return path.join(artifactsDir(run), '.steps', st.id);
+}
+
+function reviewsDir(run: RunState, st: Station): string {
+  return path.join(artifactsDir(run), '.reviews', st.id);
+}
+
+/** Do an `each` station one step at a time, sending each step to the model its role calls for. */
+async function doSteps(run: RunState, st: Station, deps: EngineDeps, ctx: RouteContext, fallback: Target[], steps: Step[]): Promise<void> {
+  const ss = stateOf(run, st);
+  const dir = stepsDir(run, st);
+  let done = Math.min(ss.stepsDone ?? 0, steps.length);
+  if (done === 0) fs.rmSync(dir, { recursive: true, force: true });
+  else deps.say?.(`    picking up at step ${done + 1} of ${steps.length}`);
+  const used: Target[] = [];
+  for (let i = done; i < steps.length; i++) {
+    const step = steps[i]!;
+    const role = step.role ?? st.role ?? 'implementer';
+    let candidates: Target[];
+    try {
+      candidates = resolveTargets({ ...st, role }, ctx).filter((t) => t.harness !== 'host');
+    } catch (e) {
+      if (!(e instanceof UserError)) throw e;
+      candidates = [];
+    }
+    if (candidates.length === 0) candidates = fallback;
+    deps.say?.(`    step ${i + 1}/${steps.length} [${role}] ${step.title} -> ${label(candidates[0]!)}`);
+    const res = await dispatch(run, st, deps, candidates, {
+      tag: `step-${i + 1}`, role, extras: { step: { index: i + 1, total: steps.length, step } },
+    });
+    if (!res.ok) {
+      failRun(run, deps, `${res.detail} (step ${i + 1} of ${steps.length}: ${step.title})`, st);
+      return;
+    }
+    writeFile(path.join(dir, `${String(i + 1).padStart(2, '0')}.md`), res.reply.trim() + '\n');
+    if (!used.some((t) => t.harness === res.target.harness && t.model === res.target.model)) used.push(res.target);
+    ss.stepsDone = done = i + 1;
+    ss.target = res.target;
+    logEvent(run, {
+      type: 'step.done', station: st.id,
+      data: { step: i + 1, of: steps.length, title: step.title, role, harness: res.target.harness, model: res.target.model },
+    });
+    saveRun(run);
+  }
+  ss.targets = used;
+  const out = st.outputs?.[0];
+  if (out) {
+    const parts = [`# ${st.name ?? st.id}: ${steps.length} step(s)`, ''];
+    steps.forEach((step, i) => {
+      const file = path.join(dir, `${String(i + 1).padStart(2, '0')}.md`);
+      parts.push(`## Step ${i + 1}: ${step.title}`, '', exists(file) ? fs.readFileSync(file, 'utf8').trim() : '(no note)', '');
+    });
+    writeFile(artifactPath(run, out), parts.join('\n'));
+  }
+  await finishWork(run, st, deps);
+}
+
+/** Have several reviewers judge the same work at once, then apply the station's pass rule. */
+async function doQuorum(run: RunState, st: Station, deps: EngineDeps, workers: Target[]): Promise<void> {
+  const ss = stateOf(run, st);
+  const n = st.reviewers!;
+  const rule = st.pass ?? 'all';
+  const dir = reviewsDir(run, st);
+  fs.rmSync(dir, { recursive: true, force: true });
+  const feedback = run.feedback[st.id] ?? [];
+  const results = await Promise.all(
+    Array.from({ length: n }, (_, k) => {
+      // Rotate the candidates so that, where several harnesses are usable, reviewers differ.
+      const order = [...workers.slice(k % workers.length), ...workers.slice(0, k % workers.length)];
+      return dispatch(run, st, deps, order, {
+        tag: `reviewer-${k + 1}`, role: st.role ?? 'reviewer', feedback, extras: { reviewer: { index: k + 1, total: n } },
+      });
+    }),
+  );
+  const verdicts: Array<'APPROVE' | 'REVISE'> = [];
+  const targets: Target[] = [];
+  for (let k = 0; k < n; k++) {
+    const res = results[k]!;
+    if (!res.ok) {
+      failRun(run, deps, `${res.detail} (reviewer ${k + 1} of ${n})`, st);
+      return;
+    }
+    const verdict = parseVerdict(res.reply);
+    if (!verdict) {
+      failRun(run, deps, `reviewer ${k + 1} of ${n} at station "${st.id}" gave no "VERDICT: APPROVE" or "VERDICT: REVISE" line`, st);
+      return;
+    }
+    writeFile(path.join(dir, `reviewer-${k + 1}.md`), res.reply.trim() + '\n');
+    verdicts.push(verdict);
+    targets.push(res.target);
+    logEvent(run, { type: 'review.verdict', station: st.id, data: { reviewer: k + 1, verdict, harness: res.target.harness, model: res.target.model } });
+  }
+  ss.targets = targets;
+  ss.target = targets[0];
+  const approvals = verdicts.filter((v) => v === 'APPROVE').length;
+  const passed = rule === 'all' ? approvals === n : rule === 'majority' ? approvals > n / 2 : approvals >= 1;
+  const overall = passed ? 'APPROVE' : 'REVISE';
+  const parts = [
+    `# ${st.name ?? st.id}`,
+    '',
+    `${n} reviewers judged this separately. ${approvals} of ${n} approved; the rule is "${rule}", so the result is ${overall}.`,
+    '',
+  ];
+  for (let k = 0; k < n; k++) {
+    parts.push(`## Reviewer ${k + 1}: ${label(targets[k]!)}, ${verdicts[k]}`, '', results[k]!.ok ? (results[k] as { reply: string }).reply.trim() : '', '');
+  }
+  parts.push('## Result', '', `VERDICT: ${overall}`, '');
+  const text = parts.join('\n');
+  writeFile(artifactPath(run, st.outputs![0]!), text);
+  deps.say?.(`    ${approvals} of ${n} reviewers approved (rule: ${rule})`);
+  logEvent(run, { type: 'station.verdict', station: st.id, data: { verdict: overall, approvals, reviewers: n, rule } });
+  await settle(run, st, deps, overall, text);
+}
+
 async function doAgentStation(run: RunState, st: Station, deps: EngineDeps): Promise<'continue' | 'blocked'> {
   const ss = stateOf(run, st);
-  let target: Target;
+  const ctx: RouteContext = {
+    cfg: deps.cfg,
+    specs: deps.specs,
+    installed: deps.installed,
+    host: run.options.host,
+    hostHarness: run.options.hostHarness,
+    priorAttempts: ss.attempts,
+    builder: st.independent ? builderOf(run) : undefined,
+  };
+  let candidates: Target[];
   try {
-    target = resolveTarget(st, {
-      cfg: deps.cfg,
-      specs: deps.specs,
-      installed: deps.installed,
-      host: run.options.host,
-      hostHarness: run.options.hostHarness,
-      priorAttempts: ss.attempts,
-      builder: st.independent ? builderOf(run) : undefined,
-    });
+    candidates = resolveTargets(st, ctx);
   } catch (e) {
     if (!(e instanceof UserError)) throw e;
     failRun(run, deps, e.message, st);
     return 'continue';
   }
-  if (ss.attempts > 0) archiveOutputs(run, st, ss.attempts);
+  const resuming = (ss.stepsDone ?? 0) > 0;
+  if (ss.attempts > 0 && !resuming) archiveOutputs(run, st, ss.attempts);
   ss.attempts += 1;
   ss.status = 'running';
-  ss.target = target;
   ss.startedAt = nowIso();
   ss.endedAt = undefined;
-  const packet = buildPacket(run, st, target, ss.attempts, run.feedback[st.id] ?? []);
-  writeFile(packetPath(run, st.id), packet);
-  logEvent(run, { type: 'station.started', station: st.id, data: { attempt: ss.attempts, ...target } });
-  deps.say?.(`  ${st.id}: ${target.harness}${target.model ? ` (${target.model})` : ''}${target.independence ? `, ${target.independence}` : ''}`);
-  for (const note of target.notes) deps.say?.(`    note: ${note}`);
+  ss.targets = undefined;
+  const first = candidates[0]!;
+  ss.target = first;
+  const feedback = run.feedback[st.id] ?? [];
+  const reviewers = st.reviewers ?? 1;
+  logEvent(run, { type: 'station.started', station: st.id, data: { attempt: ss.attempts, role: st.role ?? 'implementer', ...first } });
+  deps.say?.(`  ${st.id}: ${label(first)}${first.independence ? `, ${first.independence}` : ''}${reviewers > 1 && first.harness !== 'host' ? `, ${reviewers} reviewers` : ''}`);
+  for (const note of first.notes) deps.say?.(`    note: ${note}`);
 
-  if (target.harness === 'host') {
+  const waitForHost = (target: Target): 'blocked' => {
+    ss.target = target;
+    writeFile(packetPath(run, st.id), buildPacket(run, st, target, ss.attempts, feedback));
     run.status = 'awaiting-host';
     return 'blocked';
+  };
+  if (first.harness === 'host') {
+    if (reviewers > 1) deps.say?.(`    note: the line asks for ${reviewers} reviewers; the session driving the run does one review`);
+    return waitForHost(first);
+  }
+  saveRun(run);
+  const workers = candidates.filter((t) => t.harness !== 'host');
+
+  if (reviewers > 1) {
+    await doQuorum(run, st, deps, workers);
+    return 'continue';
   }
 
-  saveRun(run);
-  let reply: string;
-  if (target.harness === 'mock') {
-    reply = mockReply(st, ss.attempts);
-    for (const name of st.outputs ?? []) writeFile(artifactPath(run, name), reply);
-  } else {
-    const spec = deps.specs[target.harness]!;
-    const timeoutMs = (st.timeout_minutes ?? deps.cfg.limits.station_timeout_minutes) * 60000;
-    const res = await deps.invoke({
-      harness: target.harness, spec, prompt: packet, cwd: run.projectDir,
-      workspace: st.workspace ?? 'read', model: target.model, timeoutMs,
-    });
-    logEvent(run, {
-      type: 'harness.finished', station: st.id,
-      data: { harness: target.harness, model: target.model, ok: res.ok, exitCode: res.exitCode, durationMs: res.durationMs, error: res.error },
-    });
-    if (!res.ok) {
-      const detail = res.error ?? (res.stderr.trim().split('\n').slice(-3).join(' ') || `exit code ${res.exitCode}`);
-      failRun(run, deps, `${spec.label ?? target.harness} could not finish station "${st.id}": ${detail}`, st);
+  if (st.each && feedback.length === 0) {
+    const file = artifactPath(run, st.each);
+    const steps = exists(file) ? parseSteps(st.each, fs.readFileSync(file, 'utf8')) : undefined;
+    if (steps) {
+      await doSteps(run, st, deps, ctx, workers, steps);
       return 'continue';
     }
-    reply = res.stdout;
-    if (capturesReply(st, target) && reply.trim()) writeFile(artifactPath(run, st.outputs![0]!), reply.trim() + '\n');
+    logEvent(run, { type: 'steps.missing', station: st.id, data: { artifact: st.each } });
+    deps.say?.(`    note: no step list found in ${st.each}; doing the station in one go`);
+  }
+  ss.stepsDone = undefined;
+
+  const res = await dispatch(run, st, deps, candidates, { role: st.role ?? 'implementer', feedback });
+  if (!res.ok) {
+    const host = candidates.find((t) => t.harness === 'host');
+    if (host) {
+      deps.say?.(`    ${res.detail}; handing the station to the session driving the run`);
+      logEvent(run, { type: 'harness.failover', station: st.id, data: { to: 'host', reason: 'error' } });
+      return waitForHost(host);
+    }
+    failRun(run, deps, res.detail, st);
+    return 'continue';
+  }
+  const target = res.target;
+  ss.target = target;
+  if (target.harness === 'mock') {
+    for (const name of st.outputs ?? []) writeFile(artifactPath(run, name), res.reply);
+  } else if (capturesReply(st, target) && res.reply.trim()) {
+    writeFile(artifactPath(run, st.outputs![0]!), res.reply.trim() + '\n');
   }
 
   const missing = missingOutputs(run, st);
@@ -274,13 +554,14 @@ async function doAgentStation(run: RunState, st: Station, deps: EngineDeps): Pro
     failRun(run, deps, `station "${st.id}" finished without producing: ${missing.join(', ')}`, st);
     return 'continue';
   }
-  const source = readVerdictSource(run, st, reply);
+  const source = readVerdictSource(run, st, res.reply);
   const verdict = st.verdict ? parseVerdict(source) : undefined;
   if (st.verdict && !verdict) {
     failRun(run, deps, `station "${st.id}" gave no "VERDICT: APPROVE" or "VERDICT: REVISE" line`, st);
     return 'continue';
   }
-  settle(run, st, deps, verdict, source);
+  if (st.verdict) logEvent(run, { type: 'station.verdict', station: st.id, data: { verdict, harness: target.harness, model: target.model } });
+  await settle(run, st, deps, verdict, source);
   return 'continue';
 }
 
@@ -294,10 +575,15 @@ async function doShellStation(run: RunState, st: Station, deps: EngineDeps): Pro
   deps.say?.(`  ${st.id}: $ ${st.run}`);
   saveRun(run);
   const timeoutMs = (st.timeout_minutes ?? deps.cfg.limits.station_timeout_minutes) * 60000;
-  const { code, output } = await runShell(st.run!, run, timeoutMs);
+  const { code, output } = await (deps.shell ?? defaultShell)(st.run!, { cwd: run.projectDir, env: shellEnv(run, st), timeoutMs });
   writeFile(artifactPath(run, shellLogName(st)), output);
   if (code === 0) {
-    finishWork(run, st, deps);
+    await finishWork(run, st, deps);
+    return;
+  }
+  if (!st.on_fail) {
+    const last = output.trim().split('\n').filter(Boolean).slice(-2).join(' / ');
+    failRun(run, deps, `the command at "${st.id}" exited with code ${code}${last ? `: ${last}` : ''} (full output: ${artifactPath(run, shellLogName(st))})`, st);
     return;
   }
   const tail = output.length > 6000 ? `...\n${output.slice(-6000)}` : output;
@@ -330,11 +616,21 @@ export async function advance(run: RunState, deps: EngineDeps): Promise<RunState
         run.status = 'running';
         continue;
       }
-      if (run.status !== 'awaiting-approval') logEvent(run, { type: 'gate.waiting', station: st.id });
+      const fresh = run.status !== 'awaiting-approval';
       run.status = 'awaiting-approval';
+      if (fresh) {
+        logEvent(run, { type: 'gate.waiting', station: st.id });
+        saveRun(run);
+        await runHooks(run, deps, 'on_gate', st);
+      }
       break;
     }
     run.status = 'running';
+    const blocked = await runHooks(run, deps, 'before_station', st);
+    if (blocked) {
+      failRun(run, deps, blocked, st);
+      continue;
+    }
     if (st.kind === 'human') {
       const ss = stateOf(run, st);
       ss.attempts += 1;
@@ -349,6 +645,11 @@ export async function advance(run: RunState, deps: EngineDeps): Promise<RunState
     saveRun(run);
   }
   saveRun(run);
+  if ((run.status === 'done' || run.status === 'failed') && !run.finishNotified) {
+    run.finishNotified = true;
+    saveRun(run);
+    await runHooks(run, deps, 'on_finish');
+  }
   return run;
 }
 
@@ -382,8 +683,9 @@ export async function completeHostStation(run: RunState, deps: EngineDeps, resul
     throw new UserError(`Station "${st.id}" needs a verdict: end its output with "VERDICT: APPROVE" or "VERDICT: REVISE".`);
   }
   logEvent(run, { type: 'host.completed', station: st.id, actor: deps.actor, data: { verdict } });
+  if (st.verdict) logEvent(run, { type: 'station.verdict', station: st.id, data: { verdict, harness: 'host' } });
   run.status = 'running';
-  settle(run, st, deps, verdict, source);
+  await settle(run, st, deps, verdict, source);
   return advance(run, deps);
 }
 
@@ -397,7 +699,8 @@ export async function decide(run: RunState, deps: EngineDeps, decision: 'approve
   run.status = 'running';
   if (decision === 'approve') {
     logEvent(run, { type: 'gate.approved', station: st.id, actor: deps.actor, data: feedback ? { note: feedback } : undefined });
-    if (st.kind === 'human') {
+    const human = st.kind === 'human';
+    if (human) {
       const out = st.outputs?.[0];
       if (out) writeFile(artifactPath(run, out), `Approved by ${deps.actor} on ${nowIso()}.\n${feedback ? `\n${feedback}\n` : ''}`);
       const ss = stateOf(run, st);
@@ -405,6 +708,7 @@ export async function decide(run: RunState, deps: EngineDeps, decision: 'approve
       ss.endedAt = nowIso();
     }
     next(run);
+    if (human) await runHooks(run, deps, 'after_station', st);
   } else {
     logEvent(run, { type: 'gate.rejected', station: st.id, actor: deps.actor, data: { feedback } });
     const gotoId = st.on_fail?.goto ?? (st.kind === 'human' ? undefined : st.id);
@@ -413,35 +717,51 @@ export async function decide(run: RunState, deps: EngineDeps, decision: 'approve
   return advance(run, deps);
 }
 
+export interface RetryOptions {
+  from?: string;
+  /** Also pick up a run that still says "running" because the process doing it was stopped. */
+  force?: boolean;
+}
+
 /** Pick a failed or cancelled run back up, from the station it stopped at or an earlier one. */
-export async function retry(run: RunState, deps: EngineDeps, fromStation?: string): Promise<RunState> {
-  if (run.status !== 'failed' && run.status !== 'cancelled') {
+export async function retry(run: RunState, deps: EngineDeps, opts: RetryOptions | string = {}): Promise<RunState> {
+  const { from, force } = typeof opts === 'string' ? { from: opts, force: false } : opts;
+  if (run.status === 'running' && !force) {
+    throw new UserError(
+      `Run ${run.id} says it is still running. If the process doing it was stopped, pick it up with "asm retry ${run.id} --force".`,
+    );
+  }
+  if (run.status !== 'failed' && run.status !== 'cancelled' && run.status !== 'running') {
     throw new UserError(`Only a failed or cancelled run can be retried (status: ${run.status}).`);
   }
   let idx = Math.min(run.cursor, run.line.stations.length - 1);
-  if (fromStation) {
-    idx = run.line.stations.findIndex((s) => s.id === fromStation);
-    if (idx < 0) throw new UserError(`Line "${run.line.name}" has no station "${fromStation}"`);
+  if (from) {
+    idx = run.line.stations.findIndex((s) => s.id === from);
+    if (idx < 0) throw new UserError(`Line "${run.line.name}" has no station "${from}"`);
   }
   for (let i = idx; i < run.line.stations.length; i++) {
     const ss = stateOf(run, run.line.stations[i]!);
     ss.status = 'pending';
     ss.failures = 0;
     ss.note = undefined;
+    // Steps already finished are kept only when carrying on at the station that stopped.
+    if (from || i !== idx) ss.stepsDone = undefined;
   }
   run.cursor = idx;
   run.phase = 'work';
   run.status = 'running';
   run.failure = undefined;
-  logEvent(run, { type: 'run.retried', actor: deps.actor, data: { from: run.line.stations[idx]!.id } });
+  run.finishNotified = false;
+  logEvent(run, { type: 'run.retried', actor: deps.actor, data: { from: run.line.stations[idx]!.id, forced: !!force } });
   return advance(run, deps);
 }
 
-export function cancel(run: RunState, deps: EngineDeps): RunState {
+export async function cancel(run: RunState, deps: EngineDeps): Promise<RunState> {
   if (run.status === 'done') throw new UserError('This run has already finished.');
   run.status = 'cancelled';
   logEvent(run, { type: 'run.cancelled', actor: deps.actor });
   saveRun(run);
+  await runHooks(run, deps, 'on_finish');
   return run;
 }
 

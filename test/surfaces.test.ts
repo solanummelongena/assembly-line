@@ -28,7 +28,7 @@ test('command line: a whole run, from init to done, with machine-readable output
   assert.match(asm(sb, ['init']).out, /Set up .*\.assembly-line/);
   assert.match(fs.readFileSync(path.join(sb.project, '.gitignore'), 'utf8'), /\.assembly-line\/runs\//);
   assert.match(asm(sb, ['line', 'list']).out, /starter\/support-reply/);
-  assert.match(asm(sb, ['template', 'list', '--audience', 'support']).out, /^starter\/support-reply v1\.0\.0  \[support, customer-success\]\n.*\n$/);
+  assert.match(asm(sb, ['template', 'list', '--audience', 'customer-success']).out, /^starter\/support-reply v1\.0\.0  \[support, customer-success\]\n.*\n$/);
 
   const started = asm(sb, ['run', 'starter/support-reply', 'Customer asks where their refund is', '--harness', 'mock', '--auto', '--json'], {
     ASM_MOCK_VERDICTS: 'check.check=REVISE,APPROVE',

@@ -1,5 +1,5 @@
 name: software-feature
-version: "1.0.0"
+version: "1.1.0"
 description: Take a feature or change from request to verified, independently reviewed code.
 audience: [engineering]
 params:
@@ -28,6 +28,9 @@ stations:
     prompt: prompts/build.md
     inputs: [spec.md, plan.md]
     outputs: [build-notes.md]
+    # One dispatch per step of the plan. A step marked `role: mechanical` goes to
+    # whichever model your routing gives that role, usually a cheaper one.
+    each: plan.md
   - id: verify
     name: Run the checks
     run: "{{params.test_command}}"

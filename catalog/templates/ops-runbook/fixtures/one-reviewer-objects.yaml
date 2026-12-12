@@ -1,0 +1,12 @@
+name: both reviewers must approve; one objection sends the runbook back
+request: Runbook for rotating the database credentials
+replies:
+  # Replies are taken in order across the reviewers of each round.
+  review:
+    - "Looks complete.\n\nVERDICT: APPROVE"
+    - "Step 4 has no rollback.\n\nVERDICT: REVISE"
+    - "Fixed.\n\nVERDICT: APPROVE"
+expect:
+  status: done
+  visits: { draft: 2, review: 2 }
+  artifacts: [scope.md, runbook.md, review.md, signoff.md]

@@ -24,7 +24,10 @@ export const DEFAULT_CONFIG: Config = {
   limits: {
     max_attempts: 3,
     station_timeout_minutes: 30,
+    rate_limit_retries: 0,
+    rate_limit_wait_minutes: 5,
   },
+  hooks: {},
   catalogs: [],
 };
 

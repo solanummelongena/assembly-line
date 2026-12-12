@@ -1,0 +1,67 @@
+name: design-spec
+version: "1.0.0"
+description: Turn a design problem into a reviewed spec that compares options and can be handed to engineering.
+audience: [design, product]
+params:
+  references:
+    description: Where existing designs, research and guidelines live (folders, files or links).
+    default: the documents in this project
+stations:
+  - id: problem
+    name: State the problem
+    role: planner
+    workspace: read
+    outputs: [problem.md]
+    gate: approval
+    instructions: |
+      State the design problem in the request so that two designers would solve the same thing.
+      Look in {{params.references}} for what already exists.
+
+      Write `problem.md` with: who the user is and what they are trying to do, what goes wrong
+      for them today (with evidence where there is any, and a clear mark where there is none),
+      what is in and out of scope, constraints (platforms, accessibility, existing patterns that
+      must be kept), and a numbered list of what a good design must achieve. Each item in that
+      list must be something a reviewer can check against a design.
+  - id: options
+    name: Explore options
+    role: researcher
+    workspace: read
+    inputs: [problem.md]
+    outputs: [options.md]
+    instructions: |
+      Propose three genuinely different ways to solve the problem in `problem.md`, not three
+      variations of one idea. Look in {{params.references}} for patterns already in use.
+
+      For each option: describe the flow step by step as the user meets it, say what it does
+      well and badly against each numbered goal, what it costs to build, and what it assumes
+      about users that has not been tested. End with a comparison table and the option you
+      recommend, with the reason.
+  - id: spec
+    name: Write the design spec
+    role: writer
+    workspace: read
+    inputs: [problem.md, options.md]
+    outputs: [design-spec.md]
+    instructions: |
+      Write the design spec for the recommended option in `options.md`.
+
+      Cover: the flow, screen by screen or state by state; every state of each element (empty,
+      loading, error, disabled, long content); the exact wording of labels, buttons and
+      messages; keyboard and screen reader behaviour; what happens on small screens; and what
+      is deliberately left out. Tie each part back to the numbered goals in `problem.md`.
+      Where a decision needs a visual, describe it precisely enough to draw. List open
+      questions at the end rather than guessing.
+  - id: review
+    line: independent-review
+    with:
+      criteria: problem.md
+      work: design-spec.md
+      subject: the design spec in `design-spec.md`, including states and wording the author may have skipped
+    on_fail: { goto: spec, max_attempts: 3 }
+  - id: signoff
+    name: Design owner sign-off
+    kind: human
+    gate: required-approval
+    outputs: [signoff.md]
+    instructions: Read design-spec.md and review.md. Approve to mark the spec ready for engineering, or reject with what should change.
+    on_fail: { goto: spec, max_attempts: 3 }

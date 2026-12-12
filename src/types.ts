@@ -42,8 +42,35 @@ export interface Station {
   timeout_minutes?: number;
   /** Lines that extend this one may not remove, replace or update the station. */
   locked?: boolean;
+  /**
+   * Different wording for particular models. Keys are `model:<glob>`, a harness id or a
+   * model family (anthropic, openai, ...); the most specific match wins.
+   */
+  variants?: Record<string, Variant>;
+  /** Verdict stations: how many separate reviewers judge the work. */
+  reviewers?: number;
+  /** With several reviewers: all must approve (default), a majority, or any one. */
+  pass?: 'all' | 'majority' | 'any';
+  /**
+   * An artifact holding a step list (a fenced `steps` block, or a YAML/JSON file). The
+   * station is dispatched once per step, each routed by the step's own role.
+   */
+  each?: string;
   /** Which line definition the station came from (set by the loader). */
   origin?: string;
+}
+
+export interface Variant {
+  instructions?: string;
+  prompt?: string;
+  append_instructions?: string;
+}
+
+/** One entry of a step list: a slice of a station's work that can go to its own model. */
+export interface Step {
+  title: string;
+  detail?: string;
+  role?: string;
 }
 
 export interface ParamDecl {
@@ -153,9 +180,16 @@ export interface Config {
   limits: {
     max_attempts: number;
     station_timeout_minutes: number;
+    /** When every candidate harness is rate limited: how many times to wait and try again. */
+    rate_limit_retries: number;
+    rate_limit_wait_minutes: number;
   };
+  /** Shell commands run around stations. A failing `before_station` hook stops the run. */
+  hooks: Partial<Record<HookEvent, string[]>>;
   catalogs: CatalogEntry[];
 }
+
+export type HookEvent = 'before_station' | 'after_station' | 'on_gate' | 'on_finish';
 
 export interface Target {
   harness: string;
@@ -176,6 +210,10 @@ export interface StationState {
   /** How many times the station has sent the run back to an earlier station. */
   failures: number;
   target?: Target;
+  /** Every reviewer, when a station is judged by several. */
+  targets?: Target[];
+  /** Steps finished in the current attempt of an `each` station. */
+  stepsDone?: number;
   startedAt?: string;
   endedAt?: string;
   note?: string;
@@ -208,6 +246,8 @@ export interface RunState {
     harness?: string;
   };
   failure?: string;
+  /** Set once the on_finish hooks have run for the current outcome. */
+  finishNotified?: boolean;
   createdAt: string;
   updatedAt: string;
   createdBy: string;

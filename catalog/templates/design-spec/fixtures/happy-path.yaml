@@ -1,0 +1,8 @@
+name: a rejected sign-off goes back to the spec, then the run finishes
+request: Redesign the empty state of the projects list
+gates:
+  signoff: [reject, approve]
+expect:
+  status: done
+  visits: { spec: 2, review.check: 2 }
+  artifacts: [problem.md, options.md, design-spec.md, review.md, signoff.md]

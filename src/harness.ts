@@ -177,6 +177,7 @@ export interface InvokeResult {
   argv: string[];
   /** Set when the process could not be started or was stopped for running too long. */
   error?: string;
+  timedOut?: boolean;
 }
 
 export function buildArgv(spec: HarnessSpec, workspace: Workspace, model: string | undefined, prompt: string): string[] {
@@ -209,7 +210,9 @@ export const invokeHarness: Invoker = (req) => {
     let stdout = '';
     let stderr = '';
     let error: string | undefined;
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       error = `stopped after ${Math.round(req.timeoutMs / 60000)} minutes without finishing`;
       child.kill('SIGTERM');
       setTimeout(() => child.kill('SIGKILL'), 5000).unref();
@@ -221,7 +224,7 @@ export const invokeHarness: Invoker = (req) => {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ ok: code === 0 && !error, stdout, stderr, exitCode: code, durationMs: Date.now() - started, argv, error });
+      resolve({ ok: code === 0 && !error, stdout, stderr, exitCode: code, durationMs: Date.now() - started, argv, error, timedOut: timedOut || undefined });
     });
     child.stdin.on('error', () => {
       // the harness closed stdin early; its exit code tells the story

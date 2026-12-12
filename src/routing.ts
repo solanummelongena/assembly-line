@@ -17,10 +17,11 @@ export interface RouteContext {
 }
 
 /**
- * Decide who does an agent station: which harness and model, or the host session.
+ * Decide who may do an agent station, best choice first. The rest of the list is what
+ * the engine fails over to when a harness errors or hits a rate limit.
  * Stations name a role; config maps roles to harnesses, so a line never names a model.
  */
-export function resolveTarget(station: Station, ctx: RouteContext): Target {
+export function resolveTargets(station: Station, ctx: RouteContext): Target[] {
   const { cfg, specs } = ctx;
   const role = station.role ?? 'implementer';
   const notes: string[] = [];
@@ -33,85 +34,87 @@ export function resolveTarget(station: Station, ctx: RouteContext): Target {
   const hostTarget = (): Target => ({
     harness: 'host',
     family: ctx.hostHarness ? specs[ctx.hostHarness]?.family : undefined,
-    notes,
+    notes: [],
   });
-  const usable = (id: string): boolean => {
-    if (!specs[id]) throw new UserError(`Routing for role "${role}" names an unknown harness "${id}"`);
-    if (!isAllowed(cfg, id)) {
-      notes.push(`${id} is not on the allowed list`);
-      return false;
-    }
-    if (!ctx.installed(id)) {
-      notes.push(`${id} is not installed`);
-      return false;
-    }
-    return true;
-  };
+  const available = (id: string) => !!specs[id] && isAllowed(cfg, id) && ctx.installed(id);
   const make = (id: string, r: Route): Target => {
     const model = r.model ?? modelForTier(specs[id], r.tier ?? route.tier);
-    return { harness: id, model, family: familyOf(specs[id], model), notes };
+    return { harness: id, model, family: familyOf(specs[id], model), notes: [] };
   };
 
-  let target: Target | undefined;
+  const list: Target[] = [];
+  const add = (t: Target) => {
+    if (!list.some((x) => x.harness === t.harness && x.model === t.model)) list.push(t);
+  };
   for (const candidate of [route, ...(route.fallback ?? [])]) {
     const h = candidate.harness ?? 'auto';
-    if (h === 'host') target = hostTarget();
-    else if (h === 'mock') target = { harness: 'mock', model: candidate.model, family: familyOf(undefined, candidate.model), notes };
+    if (h === 'host') add(hostTarget());
+    else if (h === 'mock') add({ harness: 'mock', model: candidate.model, family: familyOf(undefined, candidate.model), notes: [] });
     else if (h === 'auto') {
-      if (ctx.host) target = hostTarget();
-      else {
-        const first = cfg.harnesses.prefer.find((id) => specs[id] && isAllowed(cfg, id) && ctx.installed(id));
-        if (first) target = make(first, candidate);
-      }
-    } else if (usable(h)) target = make(h, candidate);
-    if (target) break;
+      if (ctx.host) add(hostTarget());
+      else for (const id of cfg.harnesses.prefer) if (available(id)) add(make(id, candidate));
+    } else {
+      if (!specs[h]) throw new UserError(`Routing for role "${role}" names an unknown harness "${h}"`);
+      if (!isAllowed(cfg, h)) notes.push(`${h} is not on the allowed list`);
+      else if (!ctx.installed(h)) notes.push(`${h} is not installed`);
+      else add(make(h, candidate));
+    }
   }
-  if (!target) {
+  if (list.length === 0) {
     notes.push('no usable harness found, so the station waits for whoever is driving the run');
-    target = hostTarget();
+    list.push(hostTarget());
   }
 
-  if (station.independent && ctx.builder) applyIndependence(station, ctx, route, target, make);
-  return target;
+  const ordered = station.independent && ctx.builder ? withIndependence(station, ctx, route, list, notes, make, available) : list;
+  ordered[0]!.notes.unshift(...notes);
+  return ordered;
 }
 
-function applyIndependence(
+/** The first choice only. */
+export function resolveTarget(station: Station, ctx: RouteContext): Target {
+  return resolveTargets(station, ctx)[0]!;
+}
+
+/** Order, extend or filter the candidates so the judge is independent of the builder. */
+function withIndependence(
   station: Station,
   ctx: RouteContext,
   route: Route,
-  target: Target,
+  list: Target[],
+  notes: string[],
   make: (id: string, r: Route) => Target,
-): void {
-  const { cfg, specs } = ctx;
+  available: (id: string) => boolean,
+): Target[] {
   const builder = ctx.builder!;
-  const sameSession = target.harness === 'host' && builder.harness === 'host';
-  const differs = (family: string | undefined) => !!family && !!builder.family && family !== builder.family;
-
-  if (differs(target.family)) {
-    target.independence = 'cross-family';
-    return;
+  const differs = (t: Target) => !!t.family && !!builder.family && t.family !== builder.family;
+  for (const t of list) {
+    t.independence = differs(t) ? 'cross-family' : t.harness === 'host' && builder.harness === 'host' ? 'same-session' : 'fresh-context';
   }
-  const policy = cfg.routing.independence;
-  if (policy !== 'fresh-context') {
-    for (const id of cfg.harnesses.prefer) {
-      if (!specs[id] || !isAllowed(cfg, id) || !ctx.installed(id)) continue;
-      const alt = make(id, { tier: route.tier });
-      if (differs(alt.family)) {
-        target.harness = alt.harness;
-        target.model = alt.model;
-        target.family = alt.family;
-        target.independence = 'cross-family';
-        target.notes.push(`sent to ${id} so the reviewer is from a different model family than the builder (${builder.family})`);
-        return;
-      }
+  const policy = ctx.cfg.routing.independence;
+  if (policy === 'fresh-context') return list;
+
+  const cross = list.filter(differs);
+  const hadCross = differs(list[0]!);
+  for (const id of ctx.cfg.harnesses.prefer) {
+    if (!available(id)) continue;
+    const alt = make(id, { tier: route.tier });
+    if (differs(alt) && !cross.some((x) => x.harness === alt.harness && x.model === alt.model)) {
+      alt.independence = 'cross-family';
+      cross.push(alt);
     }
+  }
+  if (cross.length === 0) {
     if (policy === 'require-cross-family') {
       throw new UserError(
         `Station "${station.id}" must be judged by a different model family than the builder` +
           ` (${builder.family ?? 'unknown'}), but no allowed, installed harness provides one.`,
       );
     }
-    target.notes.push('no harness from a different model family is available; using a fresh context instead');
+    notes.push('no harness from a different model family is available; using a fresh context instead');
+    return list;
   }
-  target.independence = sameSession ? 'same-session' : 'fresh-context';
+  if (!hadCross) {
+    notes.push(`sent to ${cross[0]!.harness} so the reviewer is from a different model family than the builder (${builder.family})`);
+  }
+  return policy === 'require-cross-family' ? cross : [...cross, ...list.filter((t) => !differs(t))];
 }

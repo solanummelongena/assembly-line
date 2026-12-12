@@ -1,0 +1,51 @@
+name: software-feature-pr
+version: "1.0.0"
+description: The software-feature line, then commit the work to a branch and open a pull request once a person signs off.
+audience: [engineering]
+extends: software-feature
+params:
+  base_branch:
+    description: Branch the pull request should target.
+    default: main
+patch:
+  - insert:
+      after: deliver
+      station:
+        id: pr-text
+        name: Write the pull request
+        role: mechanical
+        workspace: read
+        prompt: prompts/pr-text.md
+        inputs: [spec.md, build-notes.md, delivery.md]
+        outputs: [pr.md]
+        # Nothing leaves this machine until a person approves here, even with --auto.
+        gate: required-approval
+        locked: true
+  - insert:
+      after: pr-text
+      station:
+        id: open-pr
+        name: Commit, push and open the pull request
+        locked: true
+        # Needs git with push access and the GitHub CLI (gh), signed in. It commits every
+        # uncommitted change in the working tree, so start the run from a clean tree.
+        # Safe to run again with "asm retry" if a step fails part way.
+        run: |
+          set -e
+          base="{{params.base_branch}}"
+          branch=$(git rev-parse --abbrev-ref HEAD)
+          if [ "$branch" = "$base" ] || [ "$branch" = "HEAD" ]; then
+            branch="asm/$ASM_RUN_ID"
+            git checkout -q -b "$branch" 2>/dev/null || git checkout -q "$branch"
+          fi
+          git add -A
+          git reset -q -- .assembly-line/runs 2>/dev/null || true
+          git diff --cached --quiet || git commit -q -F "$ASM_ARTIFACTS/pr.md"
+          git push -q -u origin "$branch"
+          if url=$(gh pr view "$branch" --json url --jq .url 2>/dev/null) && [ -n "$url" ]; then
+            echo "Pull request already open: $url"
+          else
+            gh pr create --base "$base" --head "$branch" \
+              --title "$(head -n 1 "$ASM_ARTIFACTS/pr.md")" \
+              --body "$(tail -n +3 "$ASM_ARTIFACTS/pr.md")"
+          fi
