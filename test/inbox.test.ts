@@ -9,7 +9,8 @@ import type { InvokeRequest, InvokeResult } from '../src/harness.js';
 import { login, remote } from '../src/remote.js';
 import { DEFAULT_SERVER_CONFIG, type ServerConfig, addToken } from '../src/server/auth.js';
 import { type Listening, listen } from '../src/server/index.js';
-import { loadRun, readEvents } from '../src/store.js';
+import { ATTENTION_DEFAULTS, type ProjectInput, Scanner, buildControl, checkAttention, sayEvent } from '../src/server/control.js';
+import { loadRun, logEvent, readEvents, saveRun } from '../src/store.js';
 import type { Config, RunState } from '../src/types.js';
 import { git, localLine, sandbox, write, type Sandbox } from './helpers.js';
 
@@ -410,5 +411,143 @@ test('inbox: the chat message for a question names the person it is for and offe
     assert.deepEqual(msg.blocks[1].elements.map((e: any) => [e.text.text, e.action_id]), [['Answer…', 'asm_reject'], ['Carry on without an answer', 'asm_approve']]);
   } finally {
     globalThis.fetch = real;
+  }
+});
+
+// ---------------------------------------------------------------- the control page
+
+test('control: one picture of the work in progress, the queue and why runs wait, and what waits on a person', async () => {
+  const r = await rig('  concurrent_runs: 1\n  daily_budget_usd: 5\n', (cfg) => {
+    cfg.rules = [{ lines: 'mark', view: ['ops'] }];
+    cfg.users.ben = { ...cfg.users.ben, groups: ['ops'] };
+    cfg.users.rae = { ...cfg.users.rae, groups: ['ops'] };
+  });
+  const start = (who: string, line: string, tag: string, priority?: string) =>
+    r.call(who, 'POST', '/api/projects/shop/runs', { line, request: tag, params: line === 'note' ? {} : { gate: r.gate, ...(line === 'mark' ? { tag } : {}) }, priority });
+  try {
+    assert.equal((await r.call(undefined, 'GET', '/api/control')).status, 401);
+    await start('rae', 'wait', 'holds the only place');
+    await start('rae', 'mark', 'second in line');
+    await start('ben', 'mark', 'urgent', 'high');
+    // Wait until the first run's command is under way; setting up its checkout takes a moment.
+    let status = 0;
+    let data: any;
+    for (let i = 0; i < 200; i++) {
+      ({ status, data } = await r.call('ben', 'GET', '/api/control'));
+      if (data.projects[0].working[0]?.last?.text.startsWith('Started wait')) break;
+      await pause(25);
+    }
+    assert.equal(status, 200);
+    assert.deepEqual([data.totals.working, data.totals.queued, data.totals.needs_person], [1, 2, 0]);
+    const shop = data.projects[0];
+    assert.equal(shop.name, 'shop');
+    assert.deepEqual(shop.capacity.places[0], { name: 'Runs with their own checkout', working: 1, limit: 1 });
+    assert.deepEqual(shop.working.map((x: any) => [x.request, x.line, x.station, x.by]), [['holds the only place', 'wait', 'wait', 'a command']]);
+    assert.match(shop.working[0].last.text, /^Started wait: for i in/);
+    assert.deepEqual(shop.queue.map((x: any) => [x.position, x.request, x.priority, x.may_prioritise]), [[1, 'urgent', 'high', true], [2, 'second in line', 'normal', true]]);
+    assert.equal(shop.queue[0].why, 'the one place for runs with their own checkout is taken');
+    assert.equal(shop.budget.daily_budget_usd, 5);
+    assert.equal(shop.budget.days.length, 14);
+    assert.match(data.text, /Working on 1, 2 queued, 0 waiting for a person/);
+    assert.match(data.text, /1\. urgent\n {6}mark, high priority; waiting because the one place/);
+
+    // Someone who may not see a line is told how full the project is, but not what the runs are.
+    const cy = (await r.call('cy', 'GET', '/api/control')).data;
+    assert.deepEqual([cy.totals.working, cy.totals.queued], [1, 2]);
+    assert.deepEqual([cy.projects[0].queue.length, cy.projects[0].hidden.queued, cy.projects[0].working.length], [0, 2, 1]);
+    assert.equal(JSON.stringify(cy).includes('urgent'), false);
+
+    // Moving a run up from the control page uses the same action as the run's own page.
+    assert.equal((await r.call('ben', 'POST', `/api/projects/shop/runs/${shop.queue[1].id}/priority`, { priority: 'high' })).status, 200);
+    fs.writeFileSync(path.join(r.gate, 'go'), '');
+    await r.at.app.idle();
+    const note = await start('rae', 'note', 'write a note');
+    await r.settle('rae', note.data.id);
+    const after = (await r.call('ben', 'GET', '/api/control')).data;
+    assert.deepEqual([after.totals.working, after.totals.queued, after.totals.needs_person], [0, 0, 1]);
+    assert.deepEqual(after.projects[0].needs.map((x: any) => [x.request, x.kind, x.station, x.may_decide]), [['write a note', 'sign-off', 'sign-off', true]]);
+    assert.equal((await r.call('cy', 'GET', '/api/control')).data.projects[0].needs[0].may_decide, false);
+    assert.equal(after.activity[0].text, 'Waiting for a person at sign-off');
+    assert.equal(after.attention.length, 0);
+
+    // The same picture from a terminal.
+    await login(r.at.url, { token: r.tokens.ben, project: 'shop' });
+    const text = await remote(['control'], {});
+    assert.match(text, /NEEDS ATTENTION\n {2}Nothing\./);
+    assert.match(text, /Waiting for a person:\n {4}write a note\n {6}note: sign-off at sign-off/);
+  } finally {
+    await r.close();
+  }
+});
+
+test('control: runs that failed, stalled, wait too long or near a budget are listed as needing attention', async () => {
+  const r = await rig('  concurrent_runs: 2\n');
+  try {
+    localLine(r.sb, 'broken', 'name: broken\nstations:\n  - id: check\n    run: echo no good; exit 3\n');
+    const failed = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'broken', request: 'this one fails' });
+    await r.settle('rae', failed.data.id);
+    const waits = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'note', request: 'waits for sign-off' });
+    await r.settle('rae', waits.data.id);
+    const stuck = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'note', request: 'the server stopped under this one' });
+    await r.settle('rae', stuck.data.id);
+    // As if the server had gone down while working on it, and one agent call had cost money.
+    const lost = loadRun(r.sb.project, stuck.data.id);
+    lost.status = 'running';
+    saveRun(lost);
+    const paid = loadRun(r.sb.project, waits.data.id);
+    paid.cost = { costUsd: 0.9 };
+    saveRun(paid);
+    logEvent(paid, { type: 'harness.finished', station: 'draft', data: { costUsd: 0.9 } });
+
+    const scanner = new Scanner();
+    const first = scanner.scan(r.sb.project);
+    assert.equal(scanner.scan(r.sb.project)[0], first[0], 'a run whose files have not changed is not read again');
+    const view = (minutes: number, limits: Partial<ProjectInput['limits']> = {}): any =>
+      buildControl({
+        now: new Date(Date.now() + minutes * 60000),
+        user: 'ben',
+        attention: ATTENTION_DEFAULTS,
+        visible: () => true,
+        mayPrioritise: () => true,
+        mayDecide: () => true,
+        matches: () => false,
+        projects: [{ name: 'shop', scanned: scanner.scan(r.sb.project), held: new Map(), problems: new Map([[waits.data.id, 'the note could not be sent']]), limits: { own: 2, light: 4, ...limits } }],
+      });
+
+    const now = view(0, { dailyBudget: 1, runBudget: 1 });
+    const kinds = (v: any) => v.attention.map((x: any) => `${x.severity} ${x.kind}: ${x.run?.request ?? x.project}`);
+    assert.deepEqual(kinds(now).slice(0, 3).sort(), ['stop failed: this one fails', 'stop interrupted: the server stopped under this one', 'stop problem: waits for sign-off'], 'what has stopped comes first');
+    assert.deepEqual(kinds(now).slice(3).sort(), ['wait day-budget: shop', 'wait run-budget: waits for sign-off']);
+    const about = (kind: string) => now.attention.find((x: any) => x.kind === kind).text;
+    assert.match(about('failed'), /^Failed at check: /);
+    assert.equal(about('problem'), 'The last action on it did not go through: the note could not be sent');
+    assert.equal(about('run-budget'), 'Has cost $0.90 of its $1.00 budget.');
+    assert.equal(about('day-budget'), "shop has spent $0.90 of today's $1.00 budget.");
+    assert.equal(now.projects[0].budget.today_usd, 0.9);
+    assert.equal(now.projects[0].budget.days[13].usd, 0.9);
+    assert.deepEqual(now.projects[0].needs.map((x: any) => x.kind).sort(), ['interrupted', 'sign-off']);
+
+    // Three hours on, the sign-off has waited too long.
+    const later = view(180);
+    const waiting = later.attention.find((x: any) => x.kind === 'waiting');
+    assert.equal(waiting.text, 'Has waited 3 h for sign-off at sign-off.');
+    // The day after, yesterday's spending no longer counts against today.
+    const tomorrow = view(1440, { dailyBudget: 0.5 });
+    assert.equal(tomorrow.attention.some((x: any) => x.kind === 'day-budget'), false);
+    assert.deepEqual([tomorrow.projects[0].budget.today_usd, tomorrow.projects[0].budget.days[12].usd], [0, 0.9]);
+    assert.deepEqual(view(0, { dailyBudget: 0.5 }).attention.filter((x: any) => x.kind === 'day-budget').map((x: any) => [x.severity, x.text]), [
+      ['stop', "shop has spent $0.90 of today's $0.50 budget; no more agent work starts today."],
+    ]);
+    // A failed run drops off the list after a few days.
+    assert.equal(view(4 * 1440).attention.some((x: any) => x.kind === 'failed'), false);
+
+    assert.equal(sayEvent({ ts: '', type: 'station.started', station: 'build', data: { harness: 'claude-code', model: 'haiku', attempt: 2 } }), 'Started build with claude-code (haiku), attempt 2');
+    assert.equal(sayEvent({ ts: '', type: 'checkout.closed', data: { merged: 'main' } }), 'Merged into main');
+    assert.equal(sayEvent({ ts: '', type: 'something.new', station: 'x' }), 'something new at x');
+    assert.throws(() => checkAttention({ waiting_hours: 2 }, 'server.yaml'), /attention has no setting "waiting_hours"/);
+    assert.throws(() => checkAttention({ waiting_minutes: 0 }, 'server.yaml'), /must be a number above 0/);
+    checkAttention({ waiting_minutes: 45 }, 'server.yaml');
+  } finally {
+    await r.close();
   }
 });

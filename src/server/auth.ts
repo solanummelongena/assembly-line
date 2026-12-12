@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunState } from '../types.js';
+import { type AttentionSettings, checkAttention } from './control.js';
 import { UserError, exists, globMatch, homeDir, isObject, readYaml, writeYaml } from '../util.js';
 
 // Who may do what on a shared server. Identity comes from an API token, or from a
@@ -67,6 +68,8 @@ export interface ServerConfig {
    * which project a repository's issues go to, when there are several projects.
    */
   github?: { webhook_secret_env: string; label?: string; project?: string; repos?: Record<string, string> };
+  /** When the control page lists a run as needing attention. Unset values keep their defaults. */
+  attention?: Partial<AttentionSettings>;
 }
 
 export interface Identity {
@@ -113,6 +116,7 @@ export function loadServerConfig(file = serverConfigFile()): ServerConfig {
   for (const [what, name] of [['inbox.project', cfg.inbox?.project], ['github.project', cfg.github?.project], ...Object.entries(cfg.github?.repos ?? {}).map(([repo, p]) => [`github.repos.${repo}`, p])] as [string, string | undefined][]) {
     if (name && !cfg.projects.some((p) => p.name === name)) throw new UserError(`${file}: ${what} names project "${name}", which is not listed under projects`);
   }
+  checkAttention(cfg.attention, file);
   if (cfg.github && !cfg.github.webhook_secret_env) throw new UserError(`${file}: github needs webhook_secret_env, the name of the environment variable that holds the webhook's secret`);
   if (cfg.slack?.requests_from && !['linked', 'anyone'].includes(cfg.slack.requests_from)) throw new UserError(`${file}: slack.requests_from is "linked" or "anyone"`);
   for (const t of cfg.triggers ?? []) {

@@ -16,6 +16,7 @@ import type { Priority, ResolvedLine, RunState, Ticket } from '../types.js';
 import { UserError, exists, globMatch } from '../util.js';
 import { type Action, type Identity, type ServerConfig, denied, deniedDecision, identify, known } from './auth.js';
 import { alsoRequested } from '../app.js';
+import { ATTENTION_DEFAULTS, type Held, Scanner, buildControl } from './control.js';
 
 // One small HTTP server: a web page for people, a JSON API for the remote command
 // line, the same tools over MCP for chat apps, and an endpoint for chat buttons.
@@ -172,22 +173,25 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
 
   const inOrder = (q: Queue): Waiting[] => [...q.waiting].sort((x, y) => RANKS[x.run.priority ?? 'normal'] - RANKS[y.run.priority ?? 'normal'] || x.seq - y.seq);
 
-  /** Whether there is room to work on this run now, given what is being worked on. */
-  function fits(q: Queue, w: Waiting): boolean {
+  /** What keeps this run waiting, given what is being worked on. Nothing, when there is room for it now. */
+  function heldBy(q: Queue, w: Waiting): string | undefined {
     const working = [...q.working.values()];
     const same = working.filter((x) => x.footing === w.footing).length;
-    if (w.footing === 'own' && same >= w.limits.own) return false;
-    if (w.footing === 'shared' && same >= 1) return false;
-    if (w.footing === 'light' && same >= LIGHT_AT_ONCE) return false;
+    if (w.footing === 'own' && same >= w.limits.own) return w.limits.own === 1 ? 'the one place for runs with their own checkout is taken' : `all ${w.limits.own} places for runs with their own checkout are taken`;
+    if (w.footing === 'shared' && same >= 1) return 'another run is working in the project folder';
+    if (w.footing === 'light' && same >= LIGHT_AT_ONCE) return `${LIGHT_AT_ONCE} runs of this kind are already going`;
     const line = w.run.line;
     for (const [pattern, max] of Object.entries(w.limits.perLine ?? {})) {
       if (!globMatch(pattern, line.name) && !globMatch(pattern, line.ref)) continue;
-      if (working.filter((x) => globMatch(pattern, x.line) || globMatch(pattern, x.ref)).length >= max) return false;
+      if (working.filter((x) => globMatch(pattern, x.line) || globMatch(pattern, x.ref)).length >= max) return `the limit of ${max} at once for "${pattern}" lines is reached`;
       break;
     }
-    if (w.limits.perPerson !== undefined && working.filter((x) => x.person === w.run.createdBy).length >= w.limits.perPerson) return false;
-    return true;
+    if (w.limits.perPerson !== undefined && working.filter((x) => x.person === w.run.createdBy).length >= w.limits.perPerson) {
+      return `${w.run.createdBy} already has ${w.limits.perPerson} going, the most one person may have at once`;
+    }
+    return undefined;
   }
+  const fits = (q: Queue, w: Waiting): boolean => heldBy(q, w) === undefined;
 
   /** Start whatever now has room: highest priority first, then whoever has waited longest. */
   function pump(name: string): void {
@@ -258,6 +262,44 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     const order = inOrder(queueOf(name));
     const at = order.findIndex((w) => w.key === key);
     return at < 0 ? undefined : { position: at + 1, waiting: order.length };
+  }
+
+  const scanner = new Scanner();
+
+  /** One picture of every project, for the control page: only what this person may see. */
+  function control(who: Identity): Record<string, unknown> {
+    const visible = (run: RunState) => run.createdBy === who.user || !denied(cfg, who, 'view', run.line);
+    return buildControl({
+      now: new Date(),
+      user: who.user,
+      attention: { ...ATTENTION_DEFAULTS, ...(cfg.attention ?? {}) },
+      visible,
+      mayPrioritise: (run) => !denied(cfg, who, 'approve', run.line),
+      mayDecide: (run) => !deniedDecision(cfg, who, run),
+      matches: (pattern, run) => globMatch(pattern, run.line.name) || globMatch(pattern, run.line.ref),
+      projects: cfg.projects.map((p) => {
+        const project = projectOf(p.name);
+        const limits = project.loaded.config.limits;
+        const q = queueOf(p.name);
+        const order = inOrder(q);
+        const held = new Map<string, Held>();
+        for (const [key, w] of q.working) held.set(key.slice(p.name.length + 1), { footing: w.footing, started: true });
+        order.forEach((w, i) => held.set(w.run.id, { footing: w.footing, started: false, position: i + 1, waiting: order.length, why: heldBy(q, w) }));
+        const problemsHere = new Map<string, string>();
+        for (const [key, text] of problems) if (key.startsWith(`${p.name}/`)) problemsHere.set(key.slice(p.name.length + 1), text);
+        return {
+          name: p.name,
+          scanned: scanner.scan(project.dir),
+          held,
+          problems: problemsHere,
+          limits: {
+            own: Math.max(1, limits.concurrent_runs ?? 3), light: LIGHT_AT_ONCE, perLine: limits.per_line, perPerson: limits.per_person,
+            runBudget: typeof limits.run_budget_usd === 'number' ? limits.run_budget_usd : undefined,
+            dailyBudget: typeof limits.daily_budget_usd === 'number' ? limits.daily_budget_usd : undefined,
+          },
+        };
+      }),
+    });
   }
 
   /** The line requests go to when nobody picked one, and the project for senders who cannot say which. */
@@ -373,6 +415,10 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
         // Whether their role lets them start a run on a line they pick (rules may still narrow which).
         may_start: !denied(cfg, who, 'run'),
       };
+    }
+    if (parts[0] === 'control' && parts.length === 1 && method === 'GET') {
+      must(who, 'view');
+      return control(who);
     }
     if (parts[0] !== 'projects' || !parts[1]) throw new HttpError(404, 'No such address.');
     const name = parts[1];

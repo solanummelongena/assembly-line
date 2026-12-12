@@ -12,6 +12,8 @@ function h(tag, attrs, ...kids) {
     if (k === 'class') el.className = v;
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'value') el.value = v;
+    // Set through the style object: the page's content security policy refuses style attributes.
+    else if (k === 'style') for (const [prop, val] of Object.entries(v)) el.style.setProperty(prop, val);
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const kid of kids.flat(Infinity)) {
@@ -73,6 +75,8 @@ function where() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   const projects = (state.me && state.me.projects) || [];
   const project = projects.includes(parts[0]) ? parts[0] : (projects.includes(localStorage.getItem('asm.project')) ? localStorage.getItem('asm.project') : projects[0]);
+  // "#/control" is the one page that covers every project.
+  if (parts[0] === 'control' && parts.length === 1) return { project, section: 'control', rest: [] };
   return { project, section: parts[1] || 'board', rest: parts.slice(2) };
 }
 const link = (project, ...parts) => `#/${[project, ...parts].map(encodeURIComponent).join('/')}`;
@@ -82,7 +86,9 @@ function chrome(at) {
   select.replaceChildren(...state.me.projects.map((p) => h('option', { value: p, selected: p === at.project }, p)));
   select.onchange = () => { localStorage.setItem('asm.project', select.value); location.hash = link(select.value, 'board'); };
   const tab = (name, label) => h('a', { href: link(at.project, name), 'aria-current': (at.section === name || (name === 'board' && at.section === 'runs')) ? 'page' : undefined }, label);
-  document.getElementById('nav').replaceChildren(tab('board', 'Runs'), tab('lines', 'Lines'), tab('stats', 'Stats'));
+  document.getElementById('nav').replaceChildren(
+    tab('board', 'Runs'), tab('lines', 'Lines'), tab('stats', 'Stats'),
+    h('a', { class: 'all', href: '#/control', 'aria-current': at.section === 'control' ? 'page' : undefined }, 'Control'));
   document.getElementById('who').replaceChildren(...[
     h('span', {}, `${state.me.user} · ${state.me.role}`),
     state.me.via === 'token' ? h('button', { class: 'link', onclick: signOut }, 'Sign out') : null,
@@ -125,7 +131,7 @@ function draw(snapshot, build) {
   const active = document.activeElement;
   const keep = active && active.id && main.contains(active) ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
   const scroll = window.scrollY;
-  main.replaceChildren(...[build()].flat().filter((n) => n !== null && n !== undefined && n !== false));
+  main.replaceChildren(...[build()].flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
   state.drawn = snapshot;
   if (keep) {
     const el = document.getElementById(keep.id);
@@ -147,7 +153,8 @@ async function show() {
   const key = location.hash;
   if (state.ui.key !== key) { state.ui = { key }; state.drawn = ''; }
   try {
-    if (at.section === 'runs' && at.rest[0]) await runPage(at.project, at.rest[0]);
+    if (at.section === 'control') await controlPage();
+    else if (at.section === 'runs' && at.rest[0]) await runPage(at.project, at.rest[0]);
     else if (at.section === 'lines' && at.rest.length) await linePage(at.project, at.rest.join('/'));
     else if (at.section === 'lines') await linesPage(at.project);
     else if (at.section === 'stats') await statsPage(at.project);
@@ -468,6 +475,210 @@ async function statsPage(project) {
   again(show, 15000);
 }
 
+// ---------------------------------------------------------------- control
+
+const usd = (n) => (n > 0 && n < 0.01 ? `$${n.toFixed(4)}` : `$${(n || 0).toFixed(2)}`);
+const lasted = (iso) => {
+  const m = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60000));
+  if (m < 1) return 'under a minute';
+  if (m < 60) return `${m} min`;
+  if (m < 2880) return `${Math.floor(m / 60)} h${m % 60 && m < 600 ? ` ${m % 60} min` : ''}`;
+  return `${Math.floor(m / 1440)} days`;
+};
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/** One small readout that follows the pointer or the focused mark. Text only. */
+function tip(target, strong, rest) {
+  let el = document.getElementById('tip');
+  if (!el) { el = h('div', { id: 'tip', class: 'tip', role: 'tooltip', hidden: true }); document.body.append(el); }
+  if (!target) { el.hidden = true; return; }
+  el.replaceChildren(h('b', {}, strong), h('span', {}, rest));
+  el.hidden = false;
+  const box = target.getBoundingClientRect();
+  const left = Math.min(window.innerWidth - el.offsetWidth - 8, Math.max(8, box.left + box.width / 2 - el.offsetWidth / 2));
+  el.style.left = `${left + window.scrollX}px`;
+  el.style.top = `${box.top + window.scrollY - el.offsetHeight - 6}px`;
+}
+
+/** A ratio against a limit: name, track, figure. The state is also said in words. */
+function meterRow(name, value, limit, opts = {}) {
+  const share = limit > 0 ? Math.min(1, value / limit) : 0;
+  const state = opts.state || (value >= limit ? 'full' : '');
+  const figure = opts.figure || `${value} of ${limit}`;
+  return h('div', { class: 'mrow' },
+    h('span', { class: 'mname' }, name),
+    h('div', { class: `meter ${state}`, role: 'meter', 'aria-label': name, 'aria-valuemin': '0', 'aria-valuemax': String(limit), 'aria-valuenow': String(value), 'aria-valuetext': `${figure}${opts.word ? `, ${opts.word}` : ''}` },
+      h('i', { style: { width: `${(share * 100).toFixed(1)}%` } })),
+    h('span', { class: 'mfig' }, figure, opts.word ? h('em', {}, ` ${opts.word}`) : state === 'full' ? h('em', {}, ' full') : null),
+  );
+}
+
+/** A clean number at or above the largest value, for the top of the scale. */
+function niceTop(max) {
+  if (!(max > 0)) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(max)));
+  for (const step of [1, 2, 2.5, 5, 10]) if (step * pow >= max) return step * pow;
+  return 10 * pow;
+}
+
+function spendChart(budget, ui, key) {
+  const days = budget.days;
+  const most = Math.max(...days.map((d) => d.usd));
+  if (!budget.cost_reported || !(most > 0)) {
+    return h('p', { class: 'empty' }, 'No cost has been reported in the last 14 days. Only harnesses that report what a call cost are counted; Claude Code does.');
+  }
+  const limit = budget.daily_budget_usd;
+  // The budget line is drawn when it is near enough to the spending to share a scale with it.
+  const withLine = limit && limit <= most * 4;
+  const top = niceTop(withLine ? Math.max(most, limit) : most);
+  const label = (d) => new Date(`${d.date}T12:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const tick = (v) => (top >= 10 ? `$${v.toFixed(0)}` : top >= 1 ? `$${v.toFixed(1)}` : `$${v.toFixed(2)}`);
+  const open = ui[key];
+  return h('figure', { class: 'chart' },
+    h('figcaption', {}, 'Spending per day, last 14 days', limit && !withLine ? h('span', { class: 'muted' }, ` · the daily budget of ${usd(limit)} is far above this scale`) : null),
+    h('div', { class: 'plot' },
+      h('div', { class: 'yaxis', 'aria-hidden': 'true' }, [top, top / 2, 0].map((v) => h('span', {}, tick(v)))),
+      h('div', { class: 'area' },
+        [1, 0.5, 0].map((f) => h('div', { class: 'grid', style: { bottom: `${f * 100}%` } })),
+        withLine ? h('div', { class: limit / top > 0.85 ? 'ref under' : 'ref', style: { bottom: `${(limit / top) * 100}%` } }, h('span', {}, `Daily budget ${usd(limit)}`)) : null,
+        h('div', { class: 'bars' }, days.map((d, i) => {
+          const last = i === days.length - 1;
+          const text = `${label(d)}${last ? ' (today)' : ''}`;
+          return h('button', {
+            class: d.usd > 0 ? 'slot some' : 'slot', type: 'button', 'aria-label': `${text}: ${usd(d.usd)}`,
+            onpointerenter: (e) => tip(e.currentTarget, usd(d.usd), text), onpointerleave: () => tip(null),
+            onfocus: (e) => tip(e.currentTarget, usd(d.usd), text), onblur: () => tip(null),
+          },
+            last && d.usd > 0 ? h('span', { class: 'cap', style: { bottom: `${(d.usd / top) * 100}%` } }, usd(d.usd)) : null,
+            h('i', { style: { height: `${(d.usd / top) * 100}%` } }));
+        })),
+      ),
+      h('div', { class: 'xaxis', 'aria-hidden': 'true' }, h('span', {}, label(days[0])), h('span', {}, label(days[Math.floor(days.length / 2)])), h('span', {}, 'Today')),
+    ),
+    h('button', { class: 'link small', 'aria-expanded': String(!!open), onclick: () => { ui[key] = !open; state.drawn = ''; show(); } }, open ? 'Hide the table' : 'Show as a table'),
+    open ? h('div', { class: 'scroll' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Day'), h('th', { class: 'num' }, 'Reported cost'))),
+      h('tbody', {}, days.slice().reverse().map((d) => h('tr', {}, h('td', {}, label(d)), h('td', { class: 'num' }, usd(d.usd)))))) ) : null,
+  );
+}
+
+const ATTENTION = {
+  interrupted: 'Interrupted', problem: 'Action failed', failed: 'Failed', waiting: 'Waiting long', quiet: 'Gone quiet', queued: 'Queued long',
+  'sent-back': 'Sent back often', 'run-budget': 'Run budget', 'day-budget': 'Daily budget', 'not-merged': 'Not merged',
+};
+const NEEDS = { 'sign-off': 'Needs sign-off', answer: 'Needs an answer', session: 'Waiting for its session', interrupted: 'Interrupted' };
+
+async function controlPage() {
+  const ui = state.ui;
+  const c = await api('GET', '/control');
+  const many = c.projects.length > 1;
+  const t = c.totals;
+  const runLink = (r) => h('a', { class: 'title', href: link(r.project, 'runs', r.id) }, r.request || r.id);
+  const inProject = (r) => (many ? h('span', {}, r.project) : null);
+  const snapshot = JSON.stringify([c.totals, c.attention, c.projects, c.activity, ui, Math.floor(Date.now() / 60000)]);
+  draw(snapshot, () => [
+    h('div', { class: 'head' }, h('div', {},
+      h('h1', {}, 'Control'),
+      h('p', { class: 'meta' }, h('span', {}, many ? `${c.projects.length} projects on this server` : `Project ${c.projects[0] ? c.projects[0].name : ''}`), h('span', {}, 'Shows what you are allowed to see'), h('span', {}, 'Updates by itself')))),
+
+    h('div', { class: 'tiles' },
+      h('div', { class: 'tile' }, h('b', {}, t.working), h('span', {}, 'being worked on')),
+      h('div', { class: 'tile' }, h('b', {}, t.queued), h('span', {}, 'in the queue')),
+      h('div', { class: 'tile' }, h('b', {}, t.needs_person), h('span', {}, 'waiting for a person')),
+      h('div', { class: `tile ${t.attention ? 'flag' : ''}` }, h('b', {}, t.attention), h('span', {}, 'needing attention')),
+      h('div', { class: 'tile' }, h('b', {}, t.cost_reported || t.daily_budget_usd ? usd(t.spent_today_usd) : '–'), h('span', {}, t.daily_budget_usd ? `spent today, of ${usd(t.daily_budget_usd)}` : 'spent today')),
+    ),
+
+    h('section', { class: `panel next ${c.attention.some((x) => x.severity === 'stop') ? 'stop' : c.attention.length ? '' : 'go'}` },
+      h('h2', {}, 'Needs attention'),
+      c.attention.length
+        ? h('ul', { class: 'rows' }, c.attention.map((x) => h('li', {},
+            h('div', { class: 'main' },
+              x.run ? runLink(x.run) : h('b', { class: 'title' }, x.project),
+              h('p', { class: 'why' }, x.text)),
+            h('div', { class: 'side' }, h('span', { class: `pill ${x.severity}` }, ATTENTION[x.kind] || x.kind)),
+            h('p', { class: 'sub' }, x.run ? [inProject(x.run), h('span', {}, x.run.line), h('span', {}, x.run.created_by)] : null, x.kind === 'day-budget' ? null : when(x.since)))))
+        : h('p', { class: 'empty' }, 'Nothing needs attention. Runs that fail, stall, wait too long or near a budget are listed here.')),
+
+    c.projects.map((p) => h('section', { class: 'project' },
+      h('div', { class: 'phead' }, h('h2', {}, many ? `Project ${p.name}` : 'Capacity and work'), h('a', { href: link(p.name, 'board') }, 'Open its run board')),
+      h('div', { class: 'cols' },
+        h('div', {},
+          h('section', { class: 'panel' }, h('h2', {}, 'Places in use'),
+            h('div', { class: 'meters' },
+              p.capacity.places.map((x) => meterRow(x.name, x.working, x.limit)),
+              p.capacity.per_line.map((x) => meterRow(`Lines matching ${x.pattern}`, x.working, x.limit)),
+              p.capacity.per_person ? (p.capacity.per_person.people.length ? p.capacity.per_person.people : [{ person: 'Each person', working: 0 }]).slice(0, 5).map((x) => meterRow(x.person, x.working, p.capacity.per_person.limit)) : null),
+            h('p', { class: 'muted small' }, 'A run waits when its kind of place, its line or its person is full. Limits are set in the project\'s config.')),
+          h('section', { class: 'panel' }, h('h2', {}, 'Budget'),
+            p.budget.daily_budget_usd
+              ? (() => {
+                  const share = p.budget.today_usd / p.budget.daily_budget_usd;
+                  const st = share >= 1 ? 'over' : share * 100 >= c.settings.budget_percent ? 'near' : '';
+                  return [
+                    h('div', { class: 'meters' }, meterRow('Today', p.budget.today_usd, p.budget.daily_budget_usd, {
+                      state: st, figure: `${usd(p.budget.today_usd)} of ${usd(p.budget.daily_budget_usd)}`, word: st === 'over' ? 'reached' : `${Math.round(share * 100)}% used`,
+                    })),
+                    st === 'over' ? h('p', { class: 'small' }, h('b', {}, 'Today\'s budget is reached.'), ' No more agent work starts in this project today.') : null,
+                  ];
+                })()
+              : h('p', {}, h('b', {}, p.budget.cost_reported ? usd(p.budget.today_usd) : 'Nothing'), ' reported today. No daily budget is set.'),
+            p.budget.run_budget_usd ? h('p', { class: 'muted small' }, `Each run may cost up to ${usd(p.budget.run_budget_usd)}.`) : null,
+            p.budget.partial ? h('p', { class: 'muted small' }, 'Runs you may not see are left out of these figures.') : null,
+            spendChart(p.budget, ui, `table:${p.name}`)),
+        ),
+        h('div', {},
+          h('section', { class: 'panel' }, h('h2', {}, 'Being worked on', h('span', { class: 'count' }, p.working.length + p.hidden.working)),
+            p.working.length
+              ? h('ul', { class: 'rows' }, p.working.map((r) => h('li', {},
+                  h('div', { class: 'main' }, runLink(r)),
+                  h('div', { class: 'side' }, h('span', { class: 'pill work' }, `${lasted(r.since)}`)),
+                  h('p', { class: 'sub' },
+                    h('span', {}, r.line, r.station ? ` at ${r.station}` : ''),
+                    r.step ? h('span', {}, `step ${Math.min(r.step.done + 1, r.step.of)} of ${r.step.of}`) : null,
+                    r.by ? h('span', {}, r.by) : null,
+                    r.attempt > 1 ? h('span', {}, `attempt ${r.attempt}`) : null,
+                    h('span', {}, r.created_by),
+                    r.cost_usd ? h('span', {}, money(r.cost_usd)) : null),
+                  r.last ? h('p', { class: 'sub latest' }, `Latest: ${r.last.text} · `, when(r.last.ts)) : null)))
+              : h('p', { class: 'empty' }, 'Nothing is being worked on.'),
+            p.hidden.working ? h('p', { class: 'muted small' }, `And ${plural(p.hidden.working, 'run', 'runs')} you may not see.`) : null),
+          h('section', { class: 'panel' }, h('h2', {}, 'Queue', h('span', { class: 'count' }, p.queue.length + p.hidden.queued)),
+            p.queue.length
+              ? h('ol', { class: 'rows' }, p.queue.map((r) => h('li', {},
+                  h('div', { class: 'main' }, h('span', { class: 'pos' }, `${r.position}.`), runLink(r)),
+                  h('div', { class: 'side' }, r.may_prioritise
+                    ? h('label', { class: 'inline' }, h('span', { class: 'sr' }, `Priority of ${r.request}`), h('select', { id: `prio-${r.id}`, onchange: (e) => act(r.project, r, 'priority', { priority: e.target.value }, `Priority set to ${e.target.value}.`) },
+                        ['high', 'normal', 'low'].map((x) => h('option', { value: x, selected: x === r.priority }, x))))
+                    : h('span', { class: `pill ${r.priority === 'high' ? 'wait' : ''}` }, `${r.priority} priority`)),
+                  h('p', { class: 'sub' }, h('span', {}, r.line), h('span', {}, r.created_by), h('span', {}, `waiting ${lasted(r.since)}`)),
+                  r.why ? h('p', { class: 'sub latest' }, `Waiting because ${r.why}.`) : null)))
+              : h('p', { class: 'empty' }, 'No run is waiting its turn.'),
+            p.hidden.queued ? h('p', { class: 'muted small' }, `And ${plural(p.hidden.queued, 'run', 'runs')} you may not see.`) : null),
+          h('section', { class: 'panel' }, h('h2', {}, 'Waiting for a person', h('span', { class: 'count' }, p.needs.length)),
+            p.needs.length
+              ? h('ul', { class: 'rows' }, p.needs.map((r) => h('li', {},
+                  h('div', { class: 'main' }, runLink(r)),
+                  h('div', { class: 'side' }, h('span', { class: `pill ${r.kind === 'interrupted' ? 'stop' : 'wait'}` }, NEEDS[r.kind] || r.kind)),
+                  h('p', { class: 'sub' }, h('span', {}, r.line, r.station ? ` at ${r.station}` : ''), h('span', {}, r.created_by), h('span', {}, `for ${lasted(r.since)}`),
+                    r.may_decide ? h('span', { class: 'you' }, r.kind === 'answer' ? 'You can answer' : 'You can decide') : null))))
+              : h('p', { class: 'empty' }, 'Nothing is waiting on anyone.')),
+        ),
+      ),
+    )),
+
+    h('section', { class: 'panel' }, h('h2', {}, 'Latest activity'),
+      c.activity.length
+        ? h('ul', { class: 'feed' }, c.activity.slice(0, 15).map((e) => h('li', {},
+            h('time', { datetime: e.ts, title: new Date(e.ts).toLocaleString() }, new Date(e.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })),
+            h('div', {},
+              h('span', {}, e.text),
+              h('a', { class: 'of', href: link(e.project, 'runs', e.run) }, many ? `${e.project} · ` : '', e.request || e.run)))))
+        : h('p', { class: 'empty' }, 'Nothing has happened yet.')),
+  ]);
+  again(show, 5000);
+}
+
 // ---------------------------------------------------------------- start
 
 async function start() {
@@ -484,5 +695,5 @@ async function start() {
   show();
 }
 
-window.addEventListener('hashchange', () => { main.focus({ preventScroll: true }); window.scrollTo(0, 0); show(); });
+window.addEventListener('hashchange', () => { tip(null); main.focus({ preventScroll: true }); window.scrollTo(0, 0); show(); });
 start();

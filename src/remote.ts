@@ -97,6 +97,8 @@ function pairs(list: string[] | undefined, what: string): Record<string, string>
 const REMOTE_HELP = `asm remote - the same commands, on a shared server
 
   asm remote projects
+  asm remote control                       every project at once: work in progress, the queue and why runs wait,
+                                           what needs a person or attention, and what was spent today
   asm remote line list | line show <line>
   asm remote request "<what you need>" [--ticket <ref>]
                                            put a request in the shared inbox; it is sorted to the right line
@@ -121,6 +123,8 @@ export async function remote(args: string[], flags: RemoteFlags, say: (line: str
     const me = await request(s, 'GET', '/api/me');
     return flags.json ? JSON.stringify(me, null, 2) : `${me.user} (${me.role}) on ${s.url}\nProjects: ${(me.projects as string[]).join(', ')}${s.project ? `\nUsing: ${s.project}` : ''}`;
   }
+  // One picture of every project: what is being worked on, what waits and why, what needs a person.
+  if (cmd === 'control') return show(await request(s, 'GET', '/api/control'));
   const project = flags.project ?? s.project;
   if (!project) throw new UserError('Which project? Pass --project <name>, or sign in again with --project. "asm remote projects" lists them.');
   const base = `/api/projects/${encodeURIComponent(project)}`;

@@ -720,7 +720,8 @@ asm serve --port 4680                         # http://127.0.0.1:4680
 
 The web page has a run board (needs a person, in progress, done, stopped), a page per run
 with its stations, artifacts, activity and the Approve and Send back buttons, a form to
-start a run from any line, and stats. It is plain HTML and JavaScript with no build step.
+start a run from any line, stats, and a [Control page](#control-every-project-at-once)
+that covers every project at once. It is plain HTML and JavaScript with no build step.
 
 The server works on runs in the background: one at a time per project while runs share
 its folder, several at once when each run has
@@ -756,7 +757,7 @@ separate_approver: true         # a required sign-off cannot come from whoever s
 People who may not see a line do not see its runs, artifacts or stats either.
 
 **From your own machine.** `asm login <address> --token <token>`, then the usual commands
-with `remote` in front: `asm remote request`, `run`, `status`, `watch`, `approve`,
+with `remote` in front: `asm remote control`, `request`, `run`, `status`, `watch`, `approve`,
 `reject`, `artifact`, `log`, `retry`, `cancel`, `priority`, `stats`, `lessons`. By default the server's agents
 do the stations. `--by me` leaves them to you (`asm remote station show`, then
 `asm remote station done --output name=file`), which works for stations that produce
@@ -830,7 +831,7 @@ github:
   webhook_secret_env: GITHUB_WEBHOOK_SECRET
   label: factory                # optional: only issues given this label; without it, every new issue
   project: shop                 # which project they belong to (needed with more than one)
-  repos: [acme/shop]            # optional: refuse deliveries from other repositories
+  repos: { acme/docs: handbook }  # optional: issues of these repositories go to another project
 ```
 
 A new issue (or one given the label) becomes a request with the issue as its ticket, so
@@ -864,6 +865,50 @@ limits:
 
 A run over a limit waits; it is not refused. Lines with `checkout: none`, such as intake,
 do not count against `concurrent_runs`, so sorting never waits behind building.
+
+### Control: every project at once
+
+The **Control** tab of the web page (and `asm remote control` in a terminal) is the one
+place to see how the whole factory is doing:
+
+- **Needs attention.** Runs that have stopped come first: failed in the last few days,
+  interrupted because the server went down, or an action that did not go through. Then
+  runs that are merely slow or costly: waiting long for a person, standing long in the
+  queue, quiet for a long time while being worked on, sent back again and again,
+  finished but not merged, or close to a budget.
+- **Places in use**, per project: how many runs of each kind are being worked on against
+  the limit, and the same for each line limit and each person.
+- **Being worked on**: the run, its line and station, which step of the plan it is on,
+  which harness and model has it, for how long, and the last thing recorded.
+- **Queue**, in the order runs will be taken, each with the reason it is waiting ("the
+  limit of 1 at once for docs-* lines is reached"). An approver can change a run's
+  priority right there.
+- **Waiting for a person**: sign-offs, questions and runs waiting for their agent
+  session, with how long they have waited and whether you are someone who can decide.
+- **Budget**: today's reported spending against `limits.daily_budget_usd`, and a chart of
+  the last 14 days with a table behind it.
+- **Latest activity** across all projects, in plain words.
+
+It updates by itself every few seconds. Everyone sees it through their own permissions:
+runs on lines you may not see are counted in "places in use" (so the numbers add up) but
+are not listed, and their cost is left out. Nothing on the page can be done that the
+person could not already do on a run's own page.
+
+When a run counts as needing attention is adjustable:
+
+```yaml
+# server.yaml (all optional; these are the defaults)
+attention:
+  waiting_minutes: 120    # waiting for a person this long
+  queued_minutes: 30      # standing in the queue this long
+  quiet_minutes: 20       # being worked on with nothing recorded this long
+  sent_back: 3            # a station on this attempt or a later one
+  budget_percent: 80      # a run or a day that has used this much of its budget
+  failed_days: 3          # how long a failed or unmerged run stays listed
+```
+
+What it does not show: the text an agent is writing while it works (harnesses hand back
+their result at the end), and it has no page for editing people, roles or limits.
 
 ## Chat and tickets
 
@@ -963,7 +1008,9 @@ git and copied back to `runs/<id>/artifacts` after each station.
   server has no clock of its own.
 - Watching a pull request after it is opened (review comments, failing CI), and merging.
 - An admin page. People, roles and rules are edited in `server.yaml`, and the server
-  reads it at start.
+  reads it at start. The Control page shows limits and budgets but does not change them.
+- Live agent output. The Control page shows which station, step and model a run is on
+  and the last thing recorded, not the text the agent is producing as it goes.
 - OAuth sign-in for chat apps. A chat app connects to the server's MCP address with a
   token in a header; apps that only offer OAuth for connectors cannot connect yet. There
   is also no built-in OIDC or SAML: single sign-on means a proxy in front that sets a header.
