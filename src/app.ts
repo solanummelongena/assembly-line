@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { LineDoc, ResolvedLine, RunState, Station } from './types.js';
+import type { LineDoc, ParamDecl, ResolvedLine, RunState, Station } from './types.js';
+import { createCheckout } from './checkout.js';
 import { type Catalog, listTemplates } from './catalog.js';
 import { type LoadedConfig, loadConfig } from './config.js';
 import { type ConnectOptions, makeNotifier } from './connect.js';
-import { type EngineDeps, currentStation, nextStep } from './engine.js';
+import { type EngineDeps, type StartOptions, currentStation, nextStep, startRun } from './engine.js';
 import { harnessSpecs, invokeHarness, isReady, type Invoker } from './harness.js';
 import { type LineContext, instantiate, listLocalLines, localLinesDir, resolveLine } from './line.js';
-import { artifactPath, packetPath, readEvents } from './store.js';
+import { runSkills } from './skills.js';
+import { artifactPath, loadRun, packetPath, readEvents } from './store.js';
 import { UserError, exists, money, whoami, writeFile, writeYaml } from './util.js';
 
 // Helpers shared by the command line and the MCP server.
@@ -27,6 +29,27 @@ export interface DepsExtra {
   /** Who is acting, when it is not the person at this machine (a shared server passes the signed-in user). */
   actor?: string;
   connect?: ConnectOptions;
+  /** Called with each run a handoff station starts. Whoever built the deps must see that it gets worked on. */
+  onSpawn?: (child: RunState) => void;
+  /** Why the person who started `parent` may not start a run on `line`, if they may not. */
+  mayStart?: (line: ResolvedLine, parent: RunState) => string | undefined;
+}
+
+const MAX_HANDOFFS = 5;
+
+/**
+ * What every new run in a project needs besides the request: the skills its stations
+ * name, and its own checkout when the project (or `mode`) asks for one.
+ */
+export function runSetup(project: Project, line: ResolvedLine, mode?: string): Pick<StartOptions, 'line' | 'projectDir' | 'skills' | 'checkout'> {
+  const want = mode ?? line.checkout ?? project.loaded.config.checkout?.mode ?? 'shared';
+  if (want !== 'shared' && want !== 'per-run') throw new UserError(`The checkout mode is "shared" or "per-run", not "${want}"`);
+  return {
+    line,
+    projectDir: project.dir,
+    skills: runSkills(project, line),
+    checkout: want === 'per-run' ? (id) => createCheckout(project.dir, id, project.loaded.config.checkout) : undefined,
+  };
 }
 
 export function depsFor(project: Project, run: RunState | undefined, say?: (m: string) => void, invoke: Invoker = invokeHarness, extra: DepsExtra = {}): EngineDeps {
@@ -45,6 +68,29 @@ export function depsFor(project: Project, run: RunState | undefined, say?: (m: s
     actor: extra.actor ?? whoami(project.dir),
     say,
     notify: makeNotifier(cfg, extra.connect),
+    handoff: (parent, st, route) => {
+      const line = resolveLine(route.line, project.ctx);
+      const no = extra.mayStart?.(line, parent);
+      if (no) throw new UserError(`Not allowed: ${no}`);
+      // Lines that hand on to each other must not go round for ever.
+      let hops = 1;
+      for (let up = parent.parent; up && hops <= MAX_HANDOFFS; hops++) up = loadRun(project.dir, up.run).parent;
+      if (hops > MAX_HANDOFFS) throw new UserError(`this request has already been handed from line to line ${MAX_HANDOFFS} times`);
+      const child = startRun({
+        ...runSetup(project, line),
+        request: route.request?.trim() || parent.request,
+        params: route.params ?? {},
+        host: parent.options.host,
+        hostHarness: parent.options.hostHarness,
+        auto: parent.options.auto,
+        harness: parent.options.harness,
+        actor: parent.createdBy,
+        ticket: parent.ticket,
+        parent: { run: parent.id, station: st.id },
+      });
+      extra.onSpawn?.(child);
+      return child;
+    },
   };
 }
 
@@ -56,6 +102,8 @@ export interface RunnableLine {
   audience?: string[];
   version?: string;
   extends?: string;
+  /** What the line can be given when it is started. */
+  params?: Record<string, ParamDecl>;
   error?: string;
 }
 
@@ -65,14 +113,20 @@ export function listRunnable(project: Project): RunnableLine[] {
   for (const l of listLocalLines(project.dir)) {
     try {
       const line = resolveLine(`local:${l.name}`, project.ctx);
-      out.push({ ref: l.name, name: l.name, source: 'local', description: line.description, audience: line.audience, version: line.version, extends: line.lineage[0] });
+      out.push({ ref: l.name, name: l.name, source: 'local', description: line.description, audience: line.audience, version: line.version, extends: line.lineage[0], params: line.params });
     } catch (e) {
       out.push({ ref: l.name, name: l.name, source: 'local', error: (e as Error).message });
     }
   }
   for (const cat of project.loaded.catalogs) {
     for (const t of listTemplates(cat)) {
-      out.push({ ref: t.ref, name: t.name, source: cat.name, description: t.description, audience: t.audience, version: t.version, extends: t.extends });
+      let params: Record<string, ParamDecl> | undefined;
+      try {
+        params = resolveLine(t.ref, project.ctx).params;
+      } catch {
+        // listed anyway; running it will report the error
+      }
+      out.push({ ref: t.ref, name: t.name, source: cat.name, description: t.description, audience: t.audience, version: t.version, extends: t.extends, params });
     }
   }
   return out;
@@ -146,6 +200,10 @@ export function runSummary(run: RunState): Record<string, unknown> {
     packet: run.status === 'awaiting-host' && st ? packetPath(run, st.id) : undefined,
     review: run.status === 'awaiting-approval' && st ? (st.outputs ?? []).map((o) => artifactPath(run, o)) : undefined,
     failure: run.failure,
+    asked: run.status === 'awaiting-approval' && st ? run.stations[st.id]?.asked : undefined,
+    checkout: run.checkout ? { dir: run.checkout.dir, branch: run.checkout.closed ? run.checkout.closed.branch : run.checkout.branch, open: !run.checkout.closed?.removed, commits: run.checkout.closed?.commits } : undefined,
+    parent: run.parent,
+    children: run.children,
     cost_usd: run.cost?.costUsd,
     tokens: run.cost ? { input: run.cost.inputTokens, output: run.cost.outputTokens } : undefined,
     stations: run.line.stations.map((s) => ({
@@ -166,6 +224,8 @@ export function describeRun(run: RunState): string {
   out.push(`Run ${run.id}`);
   out.push(`Line: ${run.line.name} (${run.line.ref})   Status: ${run.status}`);
   out.push(`Request: ${run.request.split('\n')[0]}`);
+  if (run.parent) out.push(`Started by: run ${run.parent.run} (station ${run.parent.station})`);
+  if (run.checkout && !run.checkout.closed?.removed) out.push(`Checkout: ${run.checkout.dir}   Branch: ${run.checkout.branch}`);
   out.push('');
   run.line.stations.forEach((st, i) => {
     const ss = run.stations[st.id];
@@ -179,6 +239,7 @@ export function describeRun(run: RunState): string {
       ss?.stepsDone ? `${ss.stepsDone} step(s) done` : '',
       ss && ss.attempts > 1 ? `${ss.attempts} attempts` : '',
       ss?.target?.independence ?? '',
+      st.kind === 'handoff' && ss?.status === 'done' ? (ss.note ?? '') : '',
     ].filter(Boolean).join(', ');
     out.push(`  ${mark} ${st.id.padEnd(22)} ${who}${extra ? `  ${extra}` : ''}`.trimEnd());
   });
@@ -190,6 +251,8 @@ export function describeRun(run: RunState): string {
   if (run.status === 'awaiting-approval' && st?.kind === 'human' && st.instructions) {
     out.push(st.instructions.trim(), '');
   }
+  const asked = run.status === 'awaiting-approval' && st ? run.stations[st.id]?.asked : undefined;
+  if (asked?.length) out.push('Questions for you:', ...asked.map((q) => `  - ${q}`), '');
   out.push(`Next: ${nextStep(run)}`);
   return out.join('\n');
 }

@@ -2,14 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { depsFor, describeLine, describeLog, describeRun, listRunnable, openProject, type Project } from '../app.js';
+import { depsFor, describeLine, describeLog, describeRun, listRunnable, openProject, runSetup, type Project } from '../app.js';
 import { runSummary } from '../app.js';
 import { fetchTicket, slackApi, ticketRequest, verifySlack } from '../connect.js';
 import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun, type EngineDeps } from '../engine.js';
 import { invokeHarness, isAllowed, type Invoker } from '../harness.js';
 import { collectLessons, describeLessons } from '../lessons.js';
 import { resolveLine } from '../line.js';
-import { runSkills } from '../skills.js';
 import { handleMcp, type McpContext, type McpRequest } from '../mcp.js';
 import { collectStats, describeStats } from '../stats.js';
 import { artifactsDir, listRunIds, loadRun, packetPath, readEvents } from '../store.js';
@@ -98,6 +97,9 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
   const webDir = opts.webDir ?? webDirDefault();
   const active = new Map<string, Job>();
   const tails = new Map<string, Promise<void>>();
+  const slots = new Map<string, { busy: number; waiting: (() => void)[] }>();
+  // Each person as they last signed in, with the groups their sign-on gave them.
+  const seen = new Map<string, Identity>();
   const problems = new Map<string, string>();
   const publicUrl = cfg.public_url?.replace(/\/$/, '');
 
@@ -111,13 +113,43 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     ...depsFor(project, run, undefined, opts.invoke ?? invokeHarness, {
       actor,
       connect: { project: name, env, runUrl: publicUrl ? (r) => `${publicUrl}/#/${name}/runs/${r.id}` : undefined },
+      // A run started by a handoff station is worked on like any other the server was given.
+      onSpawn: (child) => {
+        launch(name, project, actor, child, (deps) => advance(child, deps)).catch((e: unknown) => problems.set(`${name}/${child.id}`, (e as Error).message));
+      },
+      // Whoever's action leads to the new run must be allowed to start it themselves.
+      mayStart: (line) => {
+        const person = seen.get(actor);
+        if (person) return denied(cfg, person, 'run', line);
+        // A trigger was set up by an admin to start runs; its line's own settings say where they may go.
+        if ((cfg.triggers ?? []).some((t) => `trigger:${t.name}` === actor)) return undefined;
+        const who = known(cfg, actor, 'token');
+        return who ? denied(cfg, who, 'run', line) : `${actor} is not known to this server`;
+      },
     }),
     signal,
   });
 
+  /** Wait for one of a project's places for runs that have their own checkout. Resolves to a function that gives it back. */
+  function takeSlot(name: string, limit: number): Promise<() => void> {
+    const s = slots.get(name) ?? { busy: 0, waiting: [] };
+    slots.set(name, s);
+    const release = () => {
+      const next = s.waiting.shift();
+      if (next) next();
+      else s.busy -= 1;
+    };
+    if (s.busy < limit) {
+      s.busy += 1;
+      return Promise.resolve(release);
+    }
+    return new Promise((resolve) => s.waiting.push(() => resolve(release)));
+  }
+
   /**
-   * Do engine work in the background. Runs in one project share its checkout, so their
-   * work is done one at a time. The caller hears back quickly: a mistake in the request
+   * Do engine work in the background. Runs that share the project's checkout are worked on
+   * one at a time; runs with a checkout of their own are worked on together, up to
+   * `limits.concurrent_runs`. The caller hears back quickly: a mistake in the request
    * surfaces at once, long work carries on after the reply.
    */
   async function launch(name: string, project: Project, actor: string, run: RunState, work: (deps: EngineDeps) => Promise<unknown>): Promise<void> {
@@ -126,7 +158,10 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     const abort = new AbortController();
     const job: Job = { abort, started: false, done: Promise.resolve() };
     let failure: unknown;
-    const before = tails.get(name) ?? Promise.resolve();
+    const own = !!run.checkout;
+    const limit = Math.max(1, project.loaded.config.limits.concurrent_runs ?? 3);
+    let release: (() => void) | undefined;
+    const before: Promise<unknown> = own ? takeSlot(name, limit).then((r) => void (release = r)) : (tails.get(name) ?? Promise.resolve());
     job.done = before
       .then(() => {
         job.started = true;
@@ -143,9 +178,12 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
           }
         },
       )
-      .finally(() => void active.delete(key));
+      .finally(() => {
+        release?.();
+        active.delete(key);
+      });
     active.set(key, job);
-    tails.set(name, job.done);
+    if (!own) tails.set(name, job.done);
     await Promise.race([job.done, sleep(150)]);
     if (failure) {
       problems.delete(key);
@@ -285,11 +323,9 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
         request = ticketRequest(got.ticket, got.body, request);
       }
       const run = startRun({
-        line,
-        skills: runSkills(project, line),
+        ...runSetup(project, line),
         request,
         params: (body.params as Record<string, string>) ?? {},
-        projectDir: project.dir,
         host: by === 'me',
         hostHarness: by === 'me' ? 'remote' : undefined,
         auto: project.loaded.config.autonomy === 'auto',
@@ -487,11 +523,9 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     const line = resolveLine(t.line, project.ctx);
     const actor = `trigger:${t.name}`;
     const run = startRun({
-      line,
-      skills: runSkills(project, line),
+      ...runSetup(project, line),
       request: [t.request?.trim(), said].filter(Boolean).join('\n\n'),
       params: { ...(t.params ?? {}) },
-      projectDir: project.dir,
       auto: project.loaded.config.autonomy === 'auto',
       actor,
     });
@@ -537,6 +571,7 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     const publicHost = publicUrl ? new URL(publicUrl).host.toLowerCase() : undefined;
     const who = identify(cfg, req.headers, remote, opts.localUser);
     if (!who) throw new HttpError(401, cfg.auth.mode === 'tokens' ? 'Sign in with an API token (Authorization: Bearer ...). An admin creates one with "asm server token <you>".' : 'You are not signed in, or your account is not allowed on this server.');
+    seen.set(who.user, who);
     if (who.via === 'local') {
       // No sign-in at all: only this machine may connect, and only under this machine's own name.
       if (!LOOPBACK.has(remote)) throw new HttpError(403, 'Sign-in is off on this server, so it only answers on this machine.');

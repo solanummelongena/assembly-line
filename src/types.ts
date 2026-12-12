@@ -5,9 +5,9 @@
 //   catalog  - a folder or git repo of shareable line templates plus an optional policy
 //   harness  - an agent CLI (Claude Code, Codex, Cursor, pi, ...) that can do a station
 
-export type StationKind = 'agent' | 'shell' | 'human' | 'line';
+export type StationKind = 'agent' | 'shell' | 'human' | 'line' | 'handoff';
 export type Workspace = 'none' | 'read' | 'write';
-export type GateKind = 'approval' | 'required-approval';
+export type GateKind = 'approval' | 'required-approval' | 'when-asked';
 export type Tier = 'strong' | 'standard' | 'fast';
 
 export interface OnFail {
@@ -31,10 +31,20 @@ export interface Station {
   workspace?: Workspace;
   /** Shell stations: the command to run in the project directory. */
   run?: string;
+  /**
+   * Handoff stations: the artifact that holds a `route` block naming the line to start a
+   * new run on, with the request and parameters to give it.
+   */
+  route?: string;
+  /** Handoff stations: the lines a request may be sent to, as names or patterns. Empty means any. */
+  allow?: string[] | string;
   /** Line stations: reference to another line, expanded in place at load time. */
   line?: string;
   with?: Record<string, string>;
-  /** Human sign-off after the station's work is done. */
+  /**
+   * Human sign-off after the station's work is done. `when-asked` stops for a person only
+   * if the station's output has a line starting `ASK:`.
+   */
   gate?: GateKind;
   /** Agent must end with `VERDICT: APPROVE` or `VERDICT: REVISE`. */
   verdict?: boolean;
@@ -97,6 +107,8 @@ export interface LineDoc {
   tags?: string[];
   extends?: string;
   forked_from?: string;
+  /** Where runs of this line work, whatever the project's setting: `shared` for a line that changes no files. */
+  checkout?: 'shared' | 'per-run';
   params?: Record<string, ParamDecl>;
   with?: Record<string, string>;
   stations?: Station[];
@@ -111,6 +123,7 @@ export interface ResolvedLine {
   audience?: string[];
   owner?: string;
   tags?: string[];
+  checkout?: 'shared' | 'per-run';
   /** Where it was loaded from, e.g. `local:my-feature` or `starter/software-feature`. */
   ref: string;
   /** Chain of line refs this one extends, nearest first. */
@@ -242,11 +255,15 @@ export interface Config {
     /** When every candidate harness is rate limited: how many times to wait and try again. */
     rate_limit_retries: number;
     rate_limit_wait_minutes: number;
+    /** On a shared server: how many runs with their own checkout are worked on at once, per project. Default 3. */
+    concurrent_runs?: number;
     /** Stop a run once the harnesses report it has cost this much, in US dollars. */
     run_budget_usd?: number;
     /** Stop starting agent work in this project once today's runs have cost this much. */
     daily_budget_usd?: number;
   };
+  /** Whether each run works in a checkout of its own. */
+  checkout?: CheckoutSettings;
   /** US dollars per million tokens, by model name pattern, for harnesses that report tokens but not cost. */
   pricing: Record<string, { input: number; output: number }>;
   /** Shell commands run around stations. A failing `before_station` hook stops the run. */
@@ -313,6 +330,8 @@ export interface StationState {
   startedAt?: string;
   endedAt?: string;
   note?: string;
+  /** Questions the station put to a person (lines starting `ASK:` in its output). */
+  asked?: string[];
   /** What the station's calls cost, where the harness reports it. */
   cost?: Usage;
 }
@@ -348,6 +367,12 @@ export interface RunState {
   cost?: Usage;
   /** The ticket this run was started from, if any. */
   ticket?: Ticket;
+  /** The run's own checkout, when it has one. Stations work there instead of in the project folder. */
+  checkout?: RunCheckout;
+  /** The run whose handoff station started this one. */
+  parent?: { run: string; station: string };
+  /** Runs this one started through a handoff station. */
+  children?: { run: string; line: string; station: string }[];
   /** The skills its stations use, as they were when the run started. Keyed by the name the line uses. */
   skills?: Record<string, RunSkill>;
   /** Set once the on_finish hooks have run for the current outcome. */
@@ -355,6 +380,44 @@ export interface RunState {
   createdAt: string;
   updatedAt: string;
   createdBy: string;
+}
+
+export interface CheckoutSettings {
+  /** `shared`: every run works in the project folder (default). `per-run`: each run gets a git worktree and branch of its own. */
+  mode?: 'shared' | 'per-run';
+  /** What a run's checkout starts from: a branch, tag or commit. Default: the last commit (HEAD). */
+  base?: string;
+  /** A command run once in a new checkout before the first station, for example `npm ci`. */
+  setup?: string;
+  /** Leave the checkout on disk when the run finishes. */
+  keep?: boolean;
+  /** Folder the checkouts are made in. Default: under the asm home folder, outside the project. */
+  root?: string;
+}
+
+export interface RunCheckout {
+  /** Where stations work: the project's folder inside the checkout. */
+  dir: string;
+  /** The top of the checkout (the git worktree). */
+  root: string;
+  branch: string;
+  /** The commit it started from. */
+  base: string;
+  baseRef: string;
+  setup?: string;
+  /** False until the setup command has run. */
+  ready?: boolean;
+  /** The project had uncommitted changes when the run started; they are not in the checkout. */
+  uncommitted?: boolean;
+  /** Set when the run finished and its checkout was dealt with. */
+  closed?: { branch?: string; commits: number; saved?: boolean; removed: boolean; problem?: string };
+}
+
+/** What a handoff station reads: where a request goes next. */
+export interface HandoffRoute {
+  line: string;
+  request?: string;
+  params?: Record<string, string>;
 }
 
 /** One skill as a run was given it. */

@@ -1,0 +1,19 @@
+name: a clear request is sorted and a run is started without asking anyone
+request: The export button on the reports page downloads an empty file
+replies:
+  sort: |
+    The request describes something that used to work and now does not, so it is a bug.
+    software-feature came closest.
+
+    ```route
+    line: starter/bug-fix
+    request: The export button on the reports page downloads an empty file. The failing test is test/export.test.js.
+    params:
+      repro_command: npm test -- export
+    ```
+expect:
+  status: done
+  order: [lines, sort, start]
+  visits: { sort: 1 }
+  artifacts: [lines.log, route.md]
+  started: [starter/bug-fix]

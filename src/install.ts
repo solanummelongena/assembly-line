@@ -23,7 +23,7 @@ the run from this session; the state lives in files, so it survives across sessi
 ## Start
 
 1. See what is available: \`asm line list\` (add \`--json\` for details). Use \`asm line show <name>\` to see a line's stations and parameters.
-2. Pick the line that fits the request. If none clearly fits, ask the user which to use.
+2. Pick the line that fits the request. If the user named no line, \`starter/intake\` can pick for you: it sorts the request, starts a run on the right line, and that run becomes the most recent one. If nothing fits, ask the user which to use.
 3. Start it: \`asm run <line> "<the request, in the user's words>" --host ${harness} [--param name=value ...]\`
 
 ## Loop
@@ -38,6 +38,11 @@ After every \`asm\` command, read the last lines of output: they say what the ru
   Never approve on the user's behalf.
 - **A station judges work you did** (the packet says it must be independent). If you can start
   a sub-agent with a fresh context, give it the packet and let it do the station.
+- **A station asks a question** (the output says it needs an answer). Put the question to the
+  user, then run \`asm reject --feedback "<their answer>"\`. Do not answer it yourself.
+- **The work packet names a working folder.** The run has a checkout of its own: do the
+  station's work in that folder, not in the folder you started in, and stay on its branch.
+- **The run handed the work to another run.** Carry on with the run it names.
 - **The run failed.** Report the reason shown. After the cause is fixed, \`asm retry\`.
 - **The run is done.** Tell the user where the artifacts are and summarise the result.
 

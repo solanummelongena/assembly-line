@@ -4,12 +4,13 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   depsFor, describeLine, describeLog, describeRun, listRunnable, openProject, parseParams,
-  publishTemplate, runSummary, useTemplate, type Project,
+  publishTemplate, runSetup, runSummary, useTemplate, type Project,
 } from './app.js';
+import { closeCheckout, openCheckouts } from './checkout.js';
 import { checkName, initCatalog, isGitSource, listTemplates, removeClone, updateCatalog } from './catalog.js';
 import { editCatalogEntries, repoConfigFile, userConfigFile } from './config.js';
 import { fetchTicket, ticketRequest } from './connect.js';
-import { advance, cancel, completeHostStation, currentStation, decide, retry, startRun } from './engine.js';
+import { type EngineDeps, advance, cancel, completeHostStation, currentStation, decide, retry, startRun } from './engine.js';
 import { testLines } from './fixture.js';
 import { findBinary, harnessSpecs, isAllowed, isReady } from './harness.js';
 import { installFrontDoor, installTargets } from './install.js';
@@ -20,13 +21,13 @@ import { login, remote } from './remote.js';
 import { DEFAULT_SERVER_CONFIG, type Role, type ServerConfig, addToken, loadServerConfig, removeToken, saveServerConfig, serverConfigFile } from './server/auth.js';
 import { listen } from './server/index.js';
 import {
-  addSkills, checkSkill, commitCatalog, countSkills, findSkill, listSkills, nextVersion, publishSkill, removeSkill, runSkills,
+  addSkills, checkSkill, commitCatalog, countSkills, findSkill, listSkills, nextVersion, publishSkill, removeSkill,
   skillStatus, syncSkills, updateSkills, type Added,
 } from './skills.js';
 import { collectStats, describeStats } from './stats.js';
-import { listRunIds, loadRun, packetPath } from './store.js';
+import { listRunIds, loadRun, logEvent, packetPath, saveRun } from './store.js';
 import type { RunState } from './types.js';
-import { UserError, exists, findProjectDir, slugify, whoami, writeFile } from './util.js';
+import { UserError, exists, findProjectDir, globMatch, slugify, whoami, writeFile } from './util.js';
 
 const HELP = `asm - run work end to end through gated, shareable lines
 
@@ -36,7 +37,7 @@ Getting started
   asm install <harness> [--mcp]       teach a harness to drive asm (writes an Agent Skill)
 
 Lines and templates
-  asm line list                       everything you can run here
+  asm line list [--only <names>]      everything you can run here (names: comma-separated, * allowed)
   asm line show <line>                stations and parameters of a line
   asm line validate [<line>]          check one line, or all of this project's lines
   asm line test [<line>] [--catalog <name>]
@@ -74,6 +75,8 @@ Catalogs (where shared templates live)
 
 Runs
   asm run <line> "<request>" [--param k=v] [--auto] [--host <harness>] [--harness <name>]
+          [--checkout per-run|shared]   per-run: work in a checkout and branch of the run's own
+  asm run starter/intake "<request>"  let the intake line pick the line and start the run on it
   asm run <line> --ticket github:owner/repo#12 | jira:KEY-1 | linear:ENG-1
                                       take the request from a ticket, and report back on it
   asm status [<run>] [--all]          where a run stands and what it needs next
@@ -85,6 +88,9 @@ Runs
   asm retry [<run>] [--from <station>] [--force]
                                       pick up a failed or cancelled run (--force: one stuck as running)
   asm cancel [<run>]
+  asm checkout list                   runs that have a checkout of their own on disk
+  asm checkout clean [<run>...] [--failed]
+                                      remove checkouts of runs that are over; their work stays on a branch
   asm stats [--line <name>]           how runs ended, and time and pass rate per model
   asm lessons [--line <name>] [--by person|reviewer|check]
                                       every reason work was sent back, to turn repeats into checks
@@ -139,6 +145,9 @@ const OPTIONS = {
   bump: { type: 'string' },
   at: { type: 'string' },
   commit: { type: 'boolean' },
+  checkout: { type: 'string' },
+  only: { type: 'string' },
+  failed: { type: 'boolean' },
   ref: { type: 'string' },
   name: { type: 'string' },
   owner: { type: 'string' },
@@ -166,6 +175,65 @@ function report(run: RunState, flags: Flags): void {
 
 function say(flags: Flags): ((m: string) => void) | undefined {
   return flags.json ? undefined : (m) => process.stderr.write(m + '\n');
+}
+
+/**
+ * Do a step of a run's work, then carry on every run a handoff station started, one after
+ * another, and report them all. `asm serve` works on such runs side by side instead.
+ */
+async function drive(project: Project, flags: Flags, run: RunState, step: (deps: EngineDeps) => Promise<unknown>): Promise<void> {
+  const started: RunState[] = [];
+  const deps = (r: RunState) => depsFor(project, r, say(flags), undefined, { onSpawn: (c) => started.push(c) });
+  await step(deps(run));
+  const all = [run];
+  while (started.length) {
+    const child = started.shift()!;
+    say(flags)?.(`\nCarrying on run ${child.id} on ${child.line.name}`);
+    await advance(child, deps(child));
+    all.push(child);
+  }
+  if (flags.json) print(JSON.stringify(all.length === 1 ? runSummary(run) : { ...runSummary(run), started: all.slice(1).map(runSummary) }, null, 2));
+  else for (const r of all) print('\n' + describeRun(r));
+  if (all.some((r) => r.status === 'failed')) process.exitCode = 1;
+}
+
+function cmdCheckout(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+  const runs = listRunIds(project.dir).map((id) => loadRun(project.dir, id));
+  const open = openCheckouts(runs);
+  switch (sub ?? 'list') {
+    case 'list': {
+      if (flags.json) return print(JSON.stringify(open, null, 2));
+      if (!open.length) return print('No run has a checkout on disk.');
+      for (const c of open) print(`${c.run.padEnd(48)} ${c.status.padEnd(18)} ${c.branch}\n  ${c.dir}`);
+      return;
+    }
+    case 'clean': {
+      // Checkouts of runs that are still going are never removed.
+      const over = (s: string) => s === 'done' || s === 'cancelled' || (s === 'failed' && (flags.failed || args.length > 0));
+      const wanted = args.length ? args.map((a) => loadRun(project.dir, a).id) : undefined;
+      const out: string[] = [];
+      for (const c of open) {
+        if (wanted && !wanted.includes(c.run)) continue;
+        if (!over(c.status)) {
+          if (wanted) throw new UserError(`Run ${c.run} is ${c.status}. Cancel it first: asm cancel ${c.run}`);
+          continue;
+        }
+        const run = runs.find((r) => r.id === c.run)!;
+        const closed = closeCheckout(run);
+        run.checkout!.closed = closed;
+        saveRun(run);
+        logEvent(run, { type: 'checkout.closed', data: { ...closed } });
+        out.push(`Removed the checkout of ${c.run}.${closed.branch ? ` Its work is on branch ${closed.branch}${closed.saved ? ' (uncommitted changes were committed there)' : ''}.` : ' It had no changes.'}`);
+      }
+      const left = openCheckouts(runs.filter((r) => !r.checkout?.closed?.removed)).filter((c) => !wanted || wanted.includes(c.run));
+      if (!out.length) out.push('Nothing to remove.');
+      const failed = left.filter((c) => c.status === 'failed').length;
+      if (failed && !flags.failed && !wanted) out.push(`${failed} failed run(s) still have a checkout. Remove them too with: asm checkout clean --failed`);
+      return print(out.join('\n'));
+    }
+    default:
+      throw new UserError(`Unknown checkout command "${sub}". Use "asm checkout list" or "asm checkout clean".`);
+  }
 }
 
 function cmdInit(project: Project, flags: Flags): void {
@@ -266,6 +334,10 @@ function cmdDoctor(project: Project, flags: Flags): void {
   for (const [role, r] of Object.entries(cfg.routing.roles)) print(`  ${role.padEnd(12)} ${JSON.stringify(r)}`);
   print(`\nLimits: ${cfg.limits.max_attempts} attempts per station, ${cfg.limits.station_timeout_minutes} minute timeout, ` +
     (cfg.limits.rate_limit_retries ? `wait ${cfg.limits.rate_limit_wait_minutes} minute(s) up to ${cfg.limits.rate_limit_retries} time(s) when rate limited` : 'no waiting when rate limited'));
+  const co = cfg.checkout ?? {};
+  print(co.mode === 'per-run'
+    ? `\nRuns work in: a checkout and branch of their own, from ${co.base ?? 'the last commit'}${co.setup ? `, prepared with "${co.setup}"` : ''}${co.keep ? ', kept when the run is done' : ''}. "asm serve" works on up to ${cfg.limits.concurrent_runs ?? 3} at once.`
+    : '\nRuns work in: this folder, one at a time. Set "checkout: { mode: per-run }" to give each run its own checkout and branch.');
   const hooks = Object.entries(cfg.hooks ?? {}).filter(([, cmds]) => cmds?.length);
   if (hooks.length) {
     print('\nHooks (shell commands this project runs around stations):');
@@ -506,7 +578,8 @@ async function cmdLine(project: Project, sub: string | undefined, args: string[]
   switch (sub) {
     case undefined:
     case 'list': {
-      const lines = listRunnable(project);
+      const only = (flags.only ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+      const lines = listRunnable(project).filter((l) => !only.length || only.some((g) => globMatch(g, l.ref) || globMatch(g, l.name)));
       if (flags.json) return print(JSON.stringify(lines, null, 2));
       const local = lines.filter((l) => l.source === 'local');
       const shared = lines.filter((l) => l.source !== 'local');
@@ -574,12 +647,10 @@ async function cmdRun(project: Project, args: string[], flags: Flags): Promise<v
     say(flags)?.(`Read ${got.ticket.kind} ticket ${got.ticket.ref}: ${got.ticket.title}`);
   }
   const run = startRun({
-    line,
+    ...runSetup(project, line, flags.checkout),
     request,
     ticket,
-    skills: runSkills(project, line),
     params: parseParams(flags.param),
-    projectDir: project.dir,
     host: flags.host !== undefined,
     hostHarness: flags.host,
     auto: flags.auto || project.loaded.config.autonomy === 'auto',
@@ -587,8 +658,11 @@ async function cmdRun(project: Project, args: string[], flags: Flags): Promise<v
     actor: whoami(project.dir),
   });
   say(flags)?.(`Started run ${run.id} on ${line.name}`);
-  await advance(run, depsFor(project, run, say(flags)));
-  report(run, flags);
+  if (run.checkout) {
+    say(flags)?.(`It works in its own checkout, on branch ${run.checkout.branch}: ${run.checkout.dir}`);
+    if (run.checkout.uncommitted) say(flags)?.('Note: the checkout starts from the last commit. Your uncommitted changes are not in it.');
+  }
+  await drive(project, flags, run, (deps) => advance(run, deps));
 }
 
 function parseOutputs(pairs: string[] | undefined): Record<string, string> {
@@ -731,6 +805,9 @@ async function main(): Promise<void> {
       return cmdLine(project, rest[0], rest.slice(1), flags);
     case 'run':
       return cmdRun(project, rest, flags);
+    case 'checkout':
+    case 'checkouts':
+      return cmdCheckout(project, rest[0], rest.slice(1), flags);
     case 'status': {
       if (flags.all) {
         const runs = listRunIds(project.dir).map((id) => runOf(id));
@@ -747,8 +824,7 @@ async function main(): Promise<void> {
     case 'approve':
     case 'reject': {
       const run = runOf(rest[0]);
-      await decide(run, depsFor(project, run, say(flags)), cmd, cmd === 'approve' ? flags.note : flags.feedback);
-      return report(run, flags);
+      return drive(project, flags, run, (deps) => decide(run, deps, cmd, cmd === 'approve' ? flags.note : flags.feedback));
     }
     case 'station': {
       const run = runOf(rest[1]);
@@ -760,18 +836,18 @@ async function main(): Promise<void> {
       if (rest[0] === 'done') {
         const verdict = flags.verdict?.toUpperCase();
         if (verdict && verdict !== 'APPROVE' && verdict !== 'REVISE') throw new UserError('--verdict must be approve or revise');
-        await completeHostStation(run, depsFor(project, run, say(flags)), {
-          outputs: parseOutputs(flags.output),
-          verdict: verdict as 'APPROVE' | 'REVISE' | undefined,
-        });
-        return report(run, flags);
+        return drive(project, flags, run, (deps) =>
+          completeHostStation(run, deps, {
+            outputs: parseOutputs(flags.output),
+            verdict: verdict as 'APPROVE' | 'REVISE' | undefined,
+          }),
+        );
       }
       throw new UserError('Use "asm station show" or "asm station done".');
     }
     case 'retry': {
       const run = runOf(rest[0]);
-      await retry(run, depsFor(project, run, say(flags)), { from: flags.from, force: flags.force });
-      return report(run, flags);
+      return drive(project, flags, run, (deps) => retry(run, deps, { from: flags.from, force: flags.force }));
     }
     case 'cancel': {
       const run = runOf(rest[0]);

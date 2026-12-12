@@ -1,0 +1,22 @@
+name: an unclear request waits for a person, even with --auto, and their answer is used
+request: Make the reports page better
+auto: true
+replies:
+  sort:
+    - |
+      This could be a design change or a speed fix.
+
+      ASK: Is this about how the reports page looks (design-spec) or how slow it is (software-feature)?
+    - |
+      The person said it is about speed, so it is a change to the software.
+
+      ```route
+      line: starter/software-feature
+      request: Make the reports page load faster. It is slow with more than 1000 rows.
+      ```
+gates:
+  sort: reject
+expect:
+  status: done
+  visits: { sort: 2, start: 1 }
+  started: [starter/software-feature]

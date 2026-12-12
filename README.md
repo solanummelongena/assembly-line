@@ -50,6 +50,7 @@ The starter catalog that ships with `asm`:
 
 | Template | For | What it does |
 |---|---|---|
+| `starter/intake` | any | give it any request: it picks the line, fills in what that line needs, starts the run there, and asks you only when it cannot tell |
 | `starter/software-feature` | engineering | spec, plan, build step by step, run the checks, independent review, delivery note |
 | `starter/software-feature-pr` | engineering | the same, then commit, push and open a pull request after a required sign-off |
 | `starter/bug-fix` | engineering | show the bug failing, find the cause, fix, show the same command passing, independent review, sign-off on the evidence |
@@ -102,10 +103,11 @@ stations:
     gate: required-approval    # never skipped, even with --auto
 ```
 
-Station fields: `id`, `name`, `kind` (`agent`, `shell`, `human`, `line`), `role`,
+Station fields: `id`, `name`, `kind` (`agent`, `shell`, `human`, `line`, `handoff`), `role`,
 `instructions` or `prompt` (a Markdown file), `inputs`, `outputs`, `workspace`, `run`,
-`line` + `with`, `gate` (`approval`, `required-approval`), `verdict`, `independent`,
-`on_fail`, `timeout_minutes`, `locked`, `reviewers` + `pass`, `each`, `variants`, `skills`.
+`line` + `with`, `gate` (`approval`, `required-approval`, `when-asked`), `verdict`,
+`independent`, `on_fail`, `timeout_minutes`, `locked`, `reviewers` + `pass`, `each`,
+`variants`, `skills`, `route` + `allow`.
 
 `asm line show <line>` prints the resolved stations; `asm line validate` checks every line
 in the project, including that each input is produced by an earlier station.
@@ -196,6 +198,98 @@ expect:
 should do. A template keeps its fixtures in `templates/<name>/fixtures/`, and
 `asm template publish` copies a line's fixtures along with it. `expect` can also check
 `order` (stations in the order they started), `steps` and the text of a `failure`.
+
+## Many requests at once
+
+Two things let you keep sending requests without them getting in each other's way: each
+run can work in a checkout of its own, and an intake line can decide which line each
+request goes to.
+
+### A checkout per run
+
+By default every run works in your project folder, so two runs at once would edit the
+same files. Turn this on and each run gets its own copy of the project on its own branch:
+
+```yaml
+# .assembly-line/config.yaml
+checkout:
+  mode: per-run          # default: shared
+  setup: npm ci          # optional: run once in each new checkout, before the first station
+  base: main             # optional: where each run starts from (default: the last commit you are on)
+limits:
+  concurrent_runs: 3     # how many of these "asm serve" works on at once (default 3)
+```
+
+`asm run <line> "..." --checkout per-run` does it for one run. What happens:
+
+- The run starts from the last commit. Changes you have not committed are not in it; the
+  run says so when it starts.
+- Its checkout is a git worktree under `~/.assembly-line/checkouts/`, outside your
+  project, on a branch named `asm/<run id>`. Your own folder and branch are not touched.
+- The run's state (artifacts, log) still lives in your project's `.assembly-line/runs`,
+  so `asm status --all` and the server's board show every run in one place.
+- When the run is done, anything it left uncommitted is committed to its branch and the
+  checkout is removed. The run then tells you the branch and the commands to review and
+  merge it. Nothing is merged for you. A run that changed no files leaves no branch.
+- A failed or cancelled run keeps its checkout so you can look, fix and `asm retry`.
+  `asm checkout list` shows what is on disk; `asm checkout clean` removes checkouts of
+  finished and cancelled runs (add `--failed` for failed ones) and keeps their work on
+  the branch. Retrying a run whose checkout was removed puts it back.
+
+`asm serve` works on runs that have their own checkout side by side, up to
+`limits.concurrent_runs` per project; the rest show as queued. Runs that share the
+project folder are still worked on one at a time. From the command line, each `asm run`
+is its own process, so start as many as you like in separate terminals.
+
+Good to know: a line can opt out with `checkout: shared` at the top of its file (the
+intake line does, since sorting changes no files). Branches are local; pushing and pull
+requests are what `starter/software-feature-pr` adds. When your own agent session drives
+the run (`--host`), the work packet tells it to work in the run's checkout, and your
+harness may ask before editing files there.
+
+### Intake: one front door
+
+```bash
+asm run starter/intake "Export downloads an empty file since Tuesday"
+```
+
+Intake lists the lines this project can run, has a planner pick the one that fits, and
+starts a new run on that line with the request and the parameters the line needs (for a
+bug, the command that shows it). The intake run ends there and points to the run it
+started; that run points back. On the command line the new run carries straight on; on
+the server it shows up on the board like any other.
+
+- **When it cannot tell**, it asks instead of guessing. The run waits with the question,
+  and you answer with `asm reject <run> --feedback "<your answer>"` (or in the web page's
+  answer box). This happens even with `--auto`.
+- **Limit where requests may go** with `--param lines="bug-fix, software-feature, docs-*"`.
+  A route to any other line is refused. Give your team's own rules in plain words with
+  `--param guidance="anything touching billing goes to payments-feature"`.
+- **Make it yours**: `asm template use starter/intake` adds it to the project, where you
+  can fix those parameters or change the instructions.
+- **Permissions** on the server still hold: the new run is only started if the person
+  whose action led to it may start that line themselves. A trigger may point at intake,
+  so alerts and tickets are sorted too.
+
+It is built from two pieces any line can use. A station with `gate: when-asked` stops for
+a person only if its output has a line starting with `ASK:`. A `kind: handoff` station
+reads a route another station wrote and starts a run on the line it names:
+
+```yaml
+  - id: sort
+    role: planner
+    outputs: [route.md]        # ends with a ```route block: line, request, params
+    gate: when-asked
+    instructions: Pick the line for this request ...
+  - id: start
+    kind: handoff
+    route: route.md
+    allow: "bug-fix, software-feature"   # optional
+    on_fail: { goto: sort }              # a route that cannot be followed goes back with the reason
+```
+
+A request can be handed from line to line at most five times, so two lines that point at
+each other cannot go round for ever.
 
 ## Templates: share, customise, lock
 
@@ -512,8 +606,9 @@ The web page has a run board (needs a person, in progress, done, stopped), a pag
 with its stations, artifacts, activity and the Approve and Send back buttons, a form to
 start a run from any line, and stats. It is plain HTML and JavaScript with no build step.
 
-The server works on runs in the background, one at a time per project because runs in a
-project share its checkout. Cancelling a run stops the agent or command in flight. If the
+The server works on runs in the background: one at a time per project while runs share
+its folder, several at once when each run has
+[a checkout of its own](#a-checkout-per-run). Cancelling a run stops the agent or command in flight. If the
 server stops mid-run, the run shows as interrupted and can be resumed.
 
 **Who you are.** `auth.mode` in `server.yaml`:
@@ -632,7 +727,13 @@ See [Improving skills and lines](#improving-skills-and-lines).
     events.jsonl       audit trail: who or what did each thing, and when
     artifacts/         what stations produced
     packets/           the exact instructions each station was given
+
+~/.assembly-line/checkouts/<project>/<run id>/    a run's own checkout, when you use them
 ```
+
+Inside a run's own checkout, `.asm-run/` holds a working copy of the run's artifacts,
+because harnesses only let an agent write inside its working folder. It is kept out of
+git and copied back to `runs/<id>/artifacts` after each station.
 
 ## Not built yet
 
@@ -644,9 +745,16 @@ See [Improving skills and lines](#improving-skills-and-lines).
   (The two subagent files pstack ships are in `third_party/pstack/agents` for you to copy.)
 - Proposing improvements unprompted. Someone starts an improve run; nothing watches
   `asm lessons` and starts one.
-- Parallel work. Stations run one after another, and a shared server works on one run per
-  project at a time because runs share the project's checkout. Running several at once
-  needs a checkout per run.
+- Parallel stations. Several runs can go at once, but the stations inside one run still
+  go one after another.
+- Priorities and limits per line or person. Queued runs are taken first come, first
+  served, and the only limit is how many run at once per project.
+- Merging. A run with its own checkout ends with a branch; merging it, and sorting out
+  two runs that changed the same lines, is yours to do. A run also does not pick up
+  changes that land on the main branch while it works.
+- Intake does not split one request into several runs, or notice that two requests are
+  the same.
+- Cloud agents (Cursor Cloud) together with a checkout per run: not tried.
 - Scheduled runs. A trigger can be called by any scheduler (cron and `curl`), but the
   server has no clock of its own.
 - Watching a pull request after it is opened (review comments, failing CI), and merging.

@@ -1,0 +1,7 @@
+name: a request that never gets a usable route fails instead of starting something
+request: Do the thing
+replies:
+  sort: I am not sure what to do with this.
+expect:
+  status: failed
+  started: []

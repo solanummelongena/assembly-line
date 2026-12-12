@@ -1,0 +1,24 @@
+name: a route to a line that is not allowed, then one missing a required value, is sent back and fixed
+request: The export button downloads an empty file
+params:
+  lines: starter/bug-fix, starter/docs-*
+replies:
+  sort:
+    - |
+      ```route
+      line: starter/software-feature
+      ```
+    - |
+      ```route
+      line: starter/bug-fix
+      ```
+    - |
+      ```route
+      line: starter/bug-fix
+      params:
+        repro_command: npm test -- export
+      ```
+expect:
+  status: done
+  visits: { sort: 3, start: 3 }
+  started: [starter/bug-fix]

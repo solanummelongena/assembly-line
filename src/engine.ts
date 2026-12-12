@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunSkill, RunState, Station, StationState, Step, Target, Ticket, Usage } from './types.js';
+import type { Config, HarnessSpec, HookEvent, HandoffRoute, ResolvedLine, RunCheckout, RunSkill, RunState, Station, StationState, Step, Target, Ticket, Usage } from './types.js';
+import { closeCheckout, reopenCheckout, mainProjectOf } from './checkout.js';
 import { type Invoker } from './harness.js';
 import { instantiate, shellLogName } from './line.js';
 import { OWN_GROUP, stop, track } from './proc.js';
-import { type PacketExtras, buildPacket, capturesReply, parseSteps, parseVerdict, previousDir } from './packet.js';
+import { type PacketExtras, buildPacket, capturesReply, parseAsks, parseRoute, parseSteps, parseVerdict, previousDir } from './packet.js';
 import { type RouteContext, resolveTargets } from './routing.js';
-import { artifactPath, artifactsDir, logEvent, newRunId, packetPath, saveRun, spentSince } from './store.js';
+import { artifactPath, artifactsDir, agentPath, collectArtifacts, logEvent, newRunId, packetPath, saveRun, spentSince, stageArtifacts, workDir } from './store.js';
 import { UserError, asmBinDir, exists, globMatch, money, nowIso, writeFile } from './util.js';
 
 export interface ShellOptions {
@@ -35,6 +36,11 @@ export interface EngineDeps {
   signal?: AbortSignal;
   /** Tells chat and ticket systems that a run waits at a gate or has ended. The engine itself never uses the network. */
   notify?: (event: 'gate' | 'finish', run: RunState, st?: Station) => Promise<void>;
+  /**
+   * Starts a new run on another line for a handoff station, and sees that it gets worked
+   * on. Throws a UserError when the route cannot be followed (unknown line, missing parameter).
+   */
+  handoff?: (parent: RunState, st: Station, route: HandoffRoute) => RunState | Promise<RunState>;
 }
 
 export interface StartOptions {
@@ -50,6 +56,10 @@ export interface StartOptions {
   ticket?: Ticket;
   /** The skills the line's stations name, already read (see runSkills). */
   skills?: Record<string, RunSkill>;
+  /** Makes the run's own checkout once its id is known. Leave out to work in the project folder. */
+  checkout?: (runId: string) => RunCheckout | undefined;
+  /** The run whose handoff station is starting this one. */
+  parent?: { run: string; station: string };
 }
 
 /** Create a run. The line is copied into it, so later template changes do not affect it. */
@@ -59,12 +69,14 @@ export function startRun(opts: StartOptions): RunState {
   const now = nowIso();
   const stations: Record<string, StationState> = {};
   for (const st of instance.stations) stations[st.id] = { status: 'pending', attempts: 0, failures: 0 };
+  const id = newRunId(opts.request);
+  const checkout = opts.checkout?.(id);
   const run: RunState = {
-    id: newRunId(opts.request),
+    id,
     line: { ...opts.line, stations: instance.stations },
     request: opts.request,
     params: instance.params,
-    projectDir: opts.projectDir,
+    projectDir: mainProjectOf(opts.projectDir),
     status: 'running',
     cursor: 0,
     phase: 'work',
@@ -76,12 +88,16 @@ export function startRun(opts: StartOptions): RunState {
     createdBy: opts.actor,
     ...(opts.ticket ? { ticket: opts.ticket } : {}),
     ...(opts.skills ? { skills: opts.skills } : {}),
+    ...(checkout ? { checkout } : {}),
+    ...(opts.parent ? { parent: opts.parent } : {}),
   };
   saveRun(run);
   logEvent(run, {
     type: 'run.started',
     actor: opts.actor,
     data: { line: run.line.ref, lineage: run.line.lineage, request: run.request, params: run.params, ...(opts.ticket ? { ticket: `${opts.ticket.kind}:${opts.ticket.ref}` } : {}),
+      ...(checkout ? { checkout: { branch: checkout.branch, base: checkout.base, dir: checkout.dir } } : {}),
+      ...(opts.parent ? { parent: opts.parent } : {}),
       ...(opts.skills ? { skills: Object.fromEntries(Object.entries(opts.skills).map(([k, s]) => [k, `${s.ref}${s.version ? `@${s.version}` : ''} (${s.hash})`])) } : {}),
     },
   });
@@ -154,6 +170,12 @@ const defaultShell: ShellRunner = (command, opts) =>
     });
   });
 
+/** Where commands for a run are started: its own checkout while that exists, else the project folder. */
+function cwdOf(run: RunState): string {
+  const dir = workDir(run);
+  return exists(dir) ? dir : run.projectDir;
+}
+
 function shellEnv(run: RunState, st?: Station): Record<string, string> {
   const bin = asmBinDir();
   return {
@@ -162,6 +184,7 @@ function shellEnv(run: RunState, st?: Station): Record<string, string> {
     ASM_ARTIFACTS: artifactsDir(run),
     ASM_LINE: run.line.name,
     ASM_PROJECT: run.projectDir,
+    ASM_WORKDIR: cwdOf(run),
     ASM_STATUS: run.status,
     ...(st ? { ASM_STATION: st.id } : {}),
   };
@@ -176,7 +199,7 @@ async function runHooks(run: RunState, deps: EngineDeps, event: HookEvent, st?: 
   let failure: string | undefined;
   for (const command of commands) {
     const { code, output } = await (deps.shell ?? defaultShell)(command, {
-      cwd: run.projectDir,
+      cwd: cwdOf(run),
       env: { ...shellEnv(run, st), ASM_EVENT: event },
       timeoutMs: HOOK_TIMEOUT_MS,
     });
@@ -212,7 +235,15 @@ async function finishWork(run: RunState, st: Station, deps: EngineDeps): Promise
   delete run.feedback[st.id];
   logEvent(run, { type: 'station.done', station: st.id });
   deps.say?.(`  done: ${st.id}`);
-  if (st.gate) run.phase = 'gate';
+  ss.asked = undefined;
+  if (st.gate === 'when-asked') {
+    const asked = (st.outputs ?? []).flatMap((name) => (exists(artifactPath(run, name)) ? parseAsks(fs.readFileSync(artifactPath(run, name), 'utf8')) : []));
+    if (asked.length) {
+      ss.asked = asked;
+      logEvent(run, { type: 'station.asked', station: st.id, data: { questions: asked } });
+    }
+  }
+  if (st.gate && (st.gate !== 'when-asked' || ss.asked)) run.phase = 'gate';
   else next(run);
   await runHooks(run, deps, 'after_station', st);
 }
@@ -396,6 +427,7 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
     let allLimited = workers.length > 0;
     for (let i = 0; i < workers.length; i++) {
       const target = workers[i]!;
+      stageArtifacts(run, st.outputs);
       const packet = buildPacket(run, st, target, ss.attempts, d.feedback ?? [], d.extras);
       writeFile(packetPath(run, d.tag ? `${st.id}.${d.tag}` : st.id), packet);
       const meta = {
@@ -414,11 +446,12 @@ async function dispatch(run: RunState, st: Station, deps: EngineDeps, candidates
       }
       stopIfCancelled(deps);
       const res = await deps.invoke({
-        harness: target.harness, spec, prompt: packet, cwd: run.projectDir,
+        harness: target.harness, spec, prompt: packet, cwd: cwdOf(run),
         workspace: st.workspace ?? 'read', model: target.model, timeoutMs,
         branch: `asm/${run.id}-${st.id.replace(/[^a-z0-9-]/gi, '-')}-${ss.attempts}${d.extras?.step ? `-${d.extras.step.index}` : ''}`,
         signal: deps.signal,
       });
+      collectArtifacts(run);
       const usage = priced(deps.cfg, target.model, res.usage);
       const spend = usage
         ? { costUsd: usage.costUsd, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, costEstimated: usage.estimated }
@@ -614,6 +647,7 @@ async function doAgentStation(run: RunState, st: Station, deps: EngineDeps): Pro
 
   const waitForHost = (target: Target): 'blocked' => {
     ss.target = target;
+    stageArtifacts(run, st.outputs);
     writeFile(packetPath(run, st.id), buildPacket(run, st, target, ss.attempts, feedback));
     run.status = 'awaiting-host';
     return 'blocked';
@@ -687,7 +721,7 @@ async function doShellStation(run: RunState, st: Station, deps: EngineDeps): Pro
   deps.say?.(`  ${st.id}: $ ${st.run}`);
   saveRun(run);
   const timeoutMs = (st.timeout_minutes ?? deps.cfg.limits.station_timeout_minutes) * 60000;
-  const { code, output } = await (deps.shell ?? defaultShell)(st.run!, { cwd: run.projectDir, env: shellEnv(run, st), timeoutMs, signal: deps.signal });
+  const { code, output } = await (deps.shell ?? defaultShell)(st.run!, { cwd: cwdOf(run), env: shellEnv(run, st), timeoutMs, signal: deps.signal });
   writeFile(artifactPath(run, shellLogName(st)), output);
   stopIfCancelled(deps);
   if (code === 0) {
@@ -709,6 +743,60 @@ function gateIsAutomatic(run: RunState, st: Station): boolean {
   return run.options.auto && gate === 'approval';
 }
 
+/** Run the project's setup command in a run's new checkout, before its first station. */
+async function setUpCheckout(run: RunState, deps: EngineDeps): Promise<void> {
+  const c = run.checkout!;
+  deps.say?.(`  preparing the run's checkout: $ ${c.setup}`);
+  const timeoutMs = deps.cfg.limits.station_timeout_minutes * 60000;
+  const { code, output } = await (deps.shell ?? defaultShell)(c.setup!, { cwd: c.dir, env: shellEnv(run), timeoutMs, signal: deps.signal });
+  stopIfCancelled(deps);
+  writeFile(artifactPath(run, 'checkout.log'), output);
+  logEvent(run, { type: 'checkout.setup', data: { command: c.setup, code } });
+  if (code === 0) c.ready = true;
+  else failRun(run, deps, `the setup command for the run's checkout exited with code ${code}; see checkout.log`);
+}
+
+function allowList(allow: Station['allow']): string[] {
+  const list = typeof allow === 'string' ? allow.split(',') : (allow ?? []);
+  return list.map((s) => s.trim()).filter(Boolean);
+}
+
+/** Start a new run on the line a route names, and leave it to be worked on. */
+async function doHandoffStation(run: RunState, st: Station, deps: EngineDeps): Promise<void> {
+  const ss = stateOf(run, st);
+  ss.attempts += 1;
+  ss.status = 'running';
+  ss.startedAt = nowIso();
+  logEvent(run, { type: 'station.started', station: st.id, data: { attempt: ss.attempts, route: st.route } });
+  const back = (text: string) => sendBack(run, st, deps, text, st.on_fail?.goto, st.id);
+  const file = artifactPath(run, st.route!);
+  if (!exists(file)) return back(`"${st.route}" was not produced, so there is no route to follow.`);
+  const route = parseRoute(st.route!, fs.readFileSync(file, 'utf8'));
+  if (typeof route === 'string') return back(route);
+  if (route.line === run.line.name || route.line === run.line.ref) {
+    return back(`The route sends the request to "${route.line}", the line it is already on. Choose the line that will do the work.`);
+  }
+  const allowed = allowList(st.allow);
+  // An allowed name matches with or without its catalog: `bug-fix` allows `starter/bug-fix`.
+  const bare = route.line.replace(/^.*[/:]/, '');
+  if (allowed.length && !allowed.some((g) => globMatch(g, route.line) || globMatch(g, bare))) {
+    return back(`"${route.line}" is not one of the lines this request may be sent to (${allowed.join(', ')}).`);
+  }
+  if (!deps.handoff) return failRun(run, deps, `"${st.id}" starts a run on another line, which is not possible from here`, st);
+  let child: RunState;
+  try {
+    child = await deps.handoff(run, st, route);
+  } catch (e) {
+    if (!(e instanceof UserError)) throw e;
+    return back(`A run could not be started on "${route.line}": ${e.message}`);
+  }
+  (run.children ??= []).push({ run: child.id, line: child.line.name, station: st.id });
+  ss.note = `started run ${child.id} on ${child.line.name}`;
+  logEvent(run, { type: 'run.handoff', station: st.id, data: { to: child.id, line: child.line.ref } });
+  deps.say?.(`  ${st.id}: started run ${child.id} on ${child.line.name}`);
+  await finishWork(run, st, deps);
+}
+
 /** Run stations until the run finishes, fails, or needs a person or the host session. */
 export async function advance(run: RunState, deps: EngineDeps): Promise<RunState> {
   try {
@@ -722,6 +810,18 @@ export async function advance(run: RunState, deps: EngineDeps): Promise<RunState
     await runHooks(run, deps, 'on_finish');
     await tell(run, deps, 'finish');
     return run;
+  }
+  if (run.status === 'done' && run.checkout && !run.checkout.closed) {
+    try {
+      run.checkout.closed = closeCheckout(run, { keep: deps.cfg.checkout?.keep });
+    } catch (e) {
+      // Never lose a finished run over its checkout: leave it on disk and say why.
+      run.checkout.closed = { commits: 0, removed: false, problem: (e as Error).message };
+    }
+    const c = run.checkout.closed;
+    logEvent(run, { type: 'checkout.closed', data: { ...c } });
+    if (c.problem) deps.say?.(`The run's checkout was left at ${run.checkout.root}: ${c.problem}`);
+    else if (c.branch) deps.say?.(`The run's changes are on branch ${c.branch} (${c.commits} commit(s)).`);
   }
   saveRun(run);
   if ((run.status === 'done' || run.status === 'failed') && !run.finishNotified) {
@@ -738,6 +838,11 @@ async function work(run: RunState, deps: EngineDeps): Promise<void> {
     stopIfCancelled(deps);
     if (run.status === 'done' || run.status === 'failed' || run.status === 'cancelled') break;
     if (run.status === 'awaiting-host') break;
+    if (run.checkout && !run.checkout.ready) {
+      await setUpCheckout(run, deps);
+      saveRun(run);
+      continue;
+    }
     const st = currentStation(run);
     if (!st) {
       run.status = 'done';
@@ -777,6 +882,8 @@ async function work(run: RunState, deps: EngineDeps): Promise<void> {
       run.phase = 'gate';
     } else if (st.kind === 'shell') {
       await doShellStation(run, st, deps);
+    } else if (st.kind === 'handoff') {
+      await doHandoffStation(run, st, deps);
     } else {
       if ((await doAgentStation(run, st, deps)) === 'blocked') break;
     }
@@ -802,10 +909,11 @@ export async function completeHostStation(run: RunState, deps: EngineDeps, resul
     }
     writeFile(artifactPath(run, name), content);
   }
+  collectArtifacts(run);
   const missing = missingOutputs(run, st);
   if (missing.length > 0) {
     throw new UserError(
-      `Station "${st.id}" is not finished. Still missing:\n${missing.map((m) => `  ${m}: ${artifactPath(run, m)}`).join('\n')}`,
+      `Station "${st.id}" is not finished. Still missing:\n${missing.map((m) => `  ${m}: ${agentPath(run, artifactPath(run, m))}`).join('\n')}`,
     );
   }
   const source = readVerdictSource(run, st, '');
@@ -884,6 +992,7 @@ export async function retry(run: RunState, deps: EngineDeps, opts: RetryOptions 
   run.failure = undefined;
   run.finishNotified = false;
   logEvent(run, { type: 'run.retried', actor: deps.actor, data: { from: run.line.stations[idx]!.id, forced: !!force } });
+  if (run.checkout && reopenCheckout(run)) logEvent(run, { type: 'checkout.reopened', data: { dir: run.checkout.dir } });
   return advance(run, deps);
 }
 
@@ -902,14 +1011,23 @@ export function nextStep(run: RunState): string {
   const st = currentStation(run);
   switch (run.status) {
     case 'done':
-      return `Finished. Artifacts are in ${artifactsDir(run)}`;
+      return [
+        `Finished. Artifacts are in ${artifactsDir(run)}`,
+        run.children?.length ? ` The work carries on in run ${run.children.map((c) => `${c.run} (${c.line})`).join(', ')}.` : '',
+        run.checkout?.closed?.branch ? ` Its changes are on branch ${run.checkout.closed.branch}: review them with "git diff ${run.checkout.base.slice(0, 12)}...${run.checkout.closed.branch}", take them with "git merge ${run.checkout.closed.branch}".` : '',
+        run.checkout?.closed?.problem ? ` Its checkout was left at ${run.checkout.root}: ${run.checkout.closed.problem}. "asm checkout clean ${run.id}" tries again.` : '',
+      ].join('');
     case 'failed':
-      return `Failed: ${run.failure}. Fix the cause, then run "asm retry ${run.id}".`;
+      return `Failed: ${run.failure}. Fix the cause, then run "asm retry ${run.id}".${run.checkout ? ` Its checkout is kept at ${run.checkout.dir}.` : ''}`;
     case 'cancelled':
-      return `Cancelled. "asm retry ${run.id}" picks it back up.`;
+      return `Cancelled. "asm retry ${run.id}" picks it back up.${run.checkout ? ` Its checkout is kept at ${run.checkout.dir}; "asm checkout clean" removes it and keeps its work on a branch.` : ''}`;
     case 'awaiting-approval': {
       const what = st?.kind === 'human' ? `a decision at "${st.id}"` : `sign-off on "${st?.id}"`;
       const see = (st?.outputs ?? []).map((o) => artifactPath(run, o)).join(', ');
+      const asked = st ? run.stations[st.id]?.asked : undefined;
+      if (asked?.length) {
+        return `"${st!.id}" needs an answer before it goes on: ${asked.join(' ')}${see ? ` See: ${see}.` : ''} Answer with "asm reject ${run.id} --feedback \"<your answer>\"", or accept it as it is with "asm approve ${run.id}".`;
+      }
       return `Waiting for ${what}.${see ? ` Review: ${see}.` : ''} Then "asm approve ${run.id}" or "asm reject ${run.id} --feedback ...".`;
     }
     case 'awaiting-host':

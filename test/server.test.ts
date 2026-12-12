@@ -7,7 +7,7 @@ import { login, remote } from '../src/remote.js';
 import { DEFAULT_SERVER_CONFIG, type ServerConfig, addToken, loadServerConfig, saveServerConfig } from '../src/server/auth.js';
 import { type Listening, listen } from '../src/server/index.js';
 import { readEvents } from '../src/store.js';
-import { localLine, sandbox, write, type Sandbox } from './helpers.js';
+import { git, localLine, sandbox, write, type Sandbox } from './helpers.js';
 
 const NOTE = `
 name: note
@@ -407,6 +407,127 @@ test('server: a trigger lets another system start one fixed line with its own se
     assert.deepEqual([lessons[0].by, lessons[0].actor, lessons[0].station, lessons[0].sentTo, lessons[0].text], ['person', 'ben', 'sign-off', 'draft', 'Name the dashboard to look at.']);
     assert.match(text, /note: work at "draft" sent back 1 time\(s\)/);
     assert.match(text, /asm run starter\/lesson-to-check/);
+  } finally {
+    await r.close();
+  }
+});
+
+const WAIT = `
+name: wait
+params:
+  gate: { required: true }
+stations:
+  - id: wait
+    run: for i in $(seq 200); do [ -f {{params.gate}}/go ] && echo waited > waited.txt && exit 0; sleep 0.05; done; exit 1
+`;
+const GO = `
+name: go
+params:
+  gate: { required: true }
+stations:
+  - id: go
+    run: touch {{params.gate}}/go
+`;
+// A line that sorts by rule instead of by agent: it writes the route itself.
+const SORT = `
+name: sort
+checkout: shared
+params:
+  to: { required: true }
+  gate: { default: "" }
+stations:
+  - id: pick
+    run: 'printf "line: {{params.to}}\\nparams: { gate: \\"{{params.gate}}\\" }\\n" > "$ASM_ARTIFACTS/route.yaml"'
+    outputs: [route.yaml]
+  - id: start
+    kind: handoff
+    route: route.yaml
+    on_fail: { goto: pick, max_attempts: 1 }
+`;
+
+/** Make the rig's project a git repository whose runs get a checkout of their own. */
+function ownCheckouts(r: Rig, limit?: number): string {
+  write(path.join(r.sb.project, '.assembly-line', 'config.yaml'), `routing:\n  default: { harness: mock }\ncheckout:\n  mode: per-run\n${limit ? `limits:\n  concurrent_runs: ${limit}\n` : ''}`);
+  write(path.join(r.sb.project, '.gitignore'), '.assembly-line/runs/\n');
+  git(r.sb.project, 'init', '-q');
+  git(r.sb.project, 'add', '.');
+  git(r.sb.project, 'commit', '-q', '-m', 'start');
+  const gate = path.join(r.sb.root, 'gate');
+  fs.mkdirSync(gate, { recursive: true });
+  return gate;
+}
+
+test('server: runs with a checkout of their own are worked on at the same time, up to the limit', async () => {
+  Object.assign(process.env, { GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' });
+  const r = await rig(undefined, { wait: WAIT, go: GO });
+  try {
+    // The first run can only finish once the second has run: one at a time would never get there.
+    const gate = ownCheckouts(r);
+    const a = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'wait', request: 'wait for the other', params: { gate } });
+    const b = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'go', request: 'let it through', params: { gate } });
+    assert.deepEqual([a.status, b.status], [200, 200]);
+    const [doneA, doneB] = [await r.settle('rae', a.data.id), await r.settle('rae', b.data.id)];
+    assert.deepEqual([doneA.status, doneB.status], ['done', 'done']);
+    assert.equal(doneA.checkout.branch, `asm/${a.data.id}`);
+    assert.equal(git(r.sb.project, 'show', `asm/${a.data.id}:waited.txt`), 'waited\n');
+    assert.equal(fs.existsSync(path.join(r.sb.project, 'waited.txt')), false);
+
+    // With room for one, the second waits its turn.
+    fs.rmSync(path.join(gate, 'go'));
+    ownCheckouts(r, 1);
+    const c = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'wait', request: 'first in', params: { gate } });
+    const d = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'go', request: 'second in', params: { gate } });
+    await new Promise((res) => setTimeout(res, 300));
+    const waiting = (await r.call('rae', 'GET', `/api/projects/shop/runs/${d.data.id}`)).data;
+    assert.deepEqual([waiting.busy, waiting.queued, fs.existsSync(path.join(gate, 'go'))], [true, true, false]);
+    fs.writeFileSync(path.join(gate, 'go'), '');
+    assert.equal((await r.settle('rae', c.data.id)).status, 'done');
+    assert.equal((await r.settle('rae', d.data.id)).status, 'done');
+  } finally {
+    await r.close();
+  }
+});
+
+test('server: a handoff station starts a run the server then works on, if the person who asked may run that line', async () => {
+  const r = await rig(
+    (cfg) => {
+      cfg.rules = [{ lines: 'go', run: ['leads'] }];
+      cfg.triggers = [{ name: 'inbox', project: 'shop', line: 'sort', secret_env: 'INBOX_SECRET', params: { to: 'note' } }];
+    },
+    { wait: WAIT, go: GO, sort: SORT, note: NOTE },
+    { INBOX_SECRET: 'letmein' },
+  );
+  try {
+    const gate = ownCheckouts(r);
+    fs.writeFileSync(path.join(gate, 'go'), '');
+    const started = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'sort', request: 'Sort me', params: { to: 'wait', gate } });
+    const parent = await r.settle('rae', started.data.id);
+    assert.equal(parent.status, 'done');
+    assert.equal(parent.checkout, undefined);
+    assert.deepEqual(parent.children.map((c: any) => [c.line, c.station]), [['wait', 'start']]);
+    const child = await r.settle('rae', parent.children[0].run);
+    assert.deepEqual([child.status, child.created_by, child.request, child.parent.run], ['done', 'rae', 'Sort me', parent.id]);
+    assert.equal(git(r.sb.project, 'show', `asm/${child.id}:waited.txt`), 'waited\n');
+
+    // The rules that stop rae from starting "go" herself also stop a run she started from doing it for her.
+    const refused = await r.call('rae', 'POST', '/api/projects/shop/runs', { line: 'sort', request: 'Sort me', params: { to: 'go', gate } });
+    const failed = await r.settle('rae', refused.data.id);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.children, undefined);
+    assert.match(readEvents(r.sb.project, failed.id).find((e) => e.type === 'station.rejected')!.data!.text as string, /could not be started on "go": Not allowed/);
+    const all = (await r.call('ana', 'GET', '/api/projects/shop/runs')).data.runs;
+    assert.equal(all.filter((x: any) => x.line === 'go').length, 0);
+
+    // An admin who picks the failed run back up vouches for it: the action is theirs.
+    assert.equal((await r.call('ana', 'POST', `/api/projects/shop/runs/${failed.id}/retry`, {})).status, 200);
+    const vouched = await r.settle('ana', failed.id);
+    assert.equal(vouched.status, 'done');
+    assert.equal((await r.settle('ana', vouched.children[0].run)).line, 'go');
+
+    // A trigger an admin set up may hand its requests on.
+    const res = await fetch(`${r.at.url}/trigger/inbox`, { method: 'POST', headers: { authorization: 'Bearer letmein' }, body: 'An alert fired' });
+    const fired = await r.settle('ana', ((await res.json()) as any).id);
+    assert.deepEqual([fired.status, fired.created_by, fired.children.length], ['done', 'trigger:inbox', 1]);
   } finally {
     await r.close();
   }

@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
-import type { Feedback, RunState, Station, Step, Target } from './types.js';
-import { artifactPath, artifactsDir } from './store.js';
+import type { Feedback, HandoffRoute, RunState, Station, Step, Target } from './types.js';
+import { agentPath, artifactPath, artifactsDir, workDir } from './store.js';
 import { exists, globMatch, interpolate } from './util.js';
 
 /** True when the engine takes the harness's final message as the station's single output file. */
@@ -62,6 +62,55 @@ export function parseSteps(name: string, text: string): Step[] | undefined {
     } else return undefined;
   }
   return steps;
+}
+
+/** Read a route: a whole YAML or JSON file, or a fenced `route` block inside Markdown. Returns what is wrong as text. */
+export function parseRoute(name: string, text: string): HandoffRoute | string {
+  if (/\.(ya?ml|json)$/i.test(name)) return readRoute(name, text);
+  // Every place a route block opens is tried, last first: a reply may quote the fence in its prose.
+  const blocks: string[] = [];
+  for (let at = text.indexOf('```route'); at >= 0; at = text.indexOf('```route', at + 1)) {
+    const from = text.indexOf('\n', at);
+    if (from < 0) break;
+    const to = text.indexOf('```', from);
+    blocks.push(text.slice(from + 1, to < 0 ? undefined : to));
+  }
+  if (!blocks.length) return `"${name}" has no route block. It needs a fenced block that starts with \`\`\`route and holds "line:", and optionally "request:" and "params:".`;
+  let problem = '';
+  for (const block of blocks.reverse()) {
+    const route = readRoute(name, block);
+    if (typeof route !== 'string') return route;
+    problem ||= route;
+  }
+  return problem;
+}
+
+function readRoute(name: string, source: string): HandoffRoute | string {
+  let data: unknown;
+  try {
+    data = YAML.parse(source);
+  } catch (e) {
+    return `The route block in "${name}" is not valid YAML: ${(e as Error).message.split('\n')[0]}`;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return `The route block in "${name}" must hold "line:", and optionally "request:" and "params:".`;
+  const d = data as Record<string, unknown>;
+  if (typeof d.line !== 'string' || !d.line.trim()) return `The route in "${name}" names no line, so the request was not sent anywhere.`;
+  if (d.request !== undefined && d.request !== null && typeof d.request !== 'string') return `"request" in the route block of "${name}" must be text.`;
+  const params: Record<string, string> = {};
+  if (d.params !== undefined && d.params !== null) {
+    if (typeof d.params !== 'object' || Array.isArray(d.params)) return `"params" in the route block of "${name}" must map parameter names to values.`;
+    for (const [k, v] of Object.entries(d.params as Record<string, unknown>)) {
+      if (v === null || v === undefined || v === '') continue;
+      if (typeof v === 'object') return `Parameter "${k}" in the route block of "${name}" must be a single value.`;
+      params[k] = String(v);
+    }
+  }
+  return { line: d.line.trim(), request: typeof d.request === 'string' ? d.request : undefined, params };
+}
+
+/** Questions a station put to a person: lines that start with `ASK:`. */
+export function parseAsks(text: string): string[] {
+  return [...text.matchAll(/^[\s>*_`-]*ASK[\s*_`]*:[\s*_`]*(.+?)[\s*_`]*$/gm)].map((m) => m[1]!.trim()).filter(Boolean);
 }
 
 export interface PacketExtras {
@@ -131,7 +180,7 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
       }
     } else {
       lines.push('Read these files before you start:');
-      for (const name of inputs) lines.push(`- \`${name}\`: ${artifactPath(run, name)}`);
+      for (const name of inputs) lines.push(`- \`${name}\`: ${agentPath(run, artifactPath(run, name))}`);
     }
     lines.push('');
   }
@@ -142,7 +191,7 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
     lines.push('');
     lines.push('An earlier attempt at this station was sent back. Fix what the feedback names; keep what was fine.');
     if (exists(prev) && !target.cloud) {
-      for (const f of fs.readdirSync(prev)) lines.push(`- Your earlier \`${f}\`: ${path.join(prev, f)}`);
+      for (const f of fs.readdirSync(prev)) lines.push(`- Your earlier \`${f}\`: ${agentPath(run, path.join(prev, f))}`);
     }
     for (const fb of feedback) {
       lines.push('');
@@ -164,7 +213,7 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
     lines.push(`Reply with the complete content of \`${outputs[0]}\` as your final message, and nothing else. Do not write it to a file; it is saved for you.`);
   } else {
     lines.push('Write these files, creating folders as needed:');
-    for (const name of outputs) lines.push(`- \`${name}\`: ${artifactPath(run, name)}`);
+    for (const name of outputs) lines.push(`- \`${name}\`: ${agentPath(run, artifactPath(run, name))}`);
   }
   lines.push('');
 
@@ -173,8 +222,8 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
   if (target.cloud) {
     if (workspace === 'write') lines.push('- You are working in your own clone of the repository. Change files there and commit your work to your branch. Do not open a pull request.');
     else lines.push('- You may read the repository, but do not change or commit anything.');
-  } else if (workspace === 'write') lines.push(`- You may change files in the project at ${run.projectDir}.`);
-  else if (workspace === 'read') lines.push(`- You may read the project at ${run.projectDir}, but do not change its files.`);
+  } else if (workspace === 'write') lines.push(`- You may change files in the project at ${workDir(run)}.${run.checkout ? ' It is this run\'s own checkout, on its own branch: work only there, and do not switch branches.' : ''}`);
+  else if (workspace === 'read') lines.push(`- You may read the project at ${workDir(run)}, but do not change its files.`);
   else lines.push('- Work only from the request and the inputs; do not read or change project files.');
   if (station.verdict) {
     lines.push('- You are judging work, not doing it. Do not fix what you find; report it.');

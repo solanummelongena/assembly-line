@@ -57,10 +57,10 @@ const span = (ms) => (!ms ? '' : ms < 60000 ? `${Math.round(ms / 1000)} s` : ms 
 const firstLine = (text) => String(text || '').split('\n')[0];
 
 function pill(run) {
-  if (run.status === 'done') return h('span', { class: 'pill go' }, 'Done');
+  if (run.status === 'done') return h('span', { class: 'pill go' }, run.children && run.children.length ? 'Handed on' : 'Done');
   if (run.status === 'failed') return h('span', { class: 'pill stop' }, 'Failed');
   if (run.status === 'cancelled') return h('span', { class: 'pill' }, 'Cancelled');
-  if (run.status === 'awaiting-approval') return h('span', { class: 'pill wait' }, 'Needs sign-off');
+  if (run.status === 'awaiting-approval') return h('span', { class: 'pill wait' }, run.asked && run.asked.length ? 'Needs an answer' : 'Needs sign-off');
   if (run.status === 'awaiting-host') return h('span', { class: 'pill wait' }, 'Waiting for its session');
   if (run.interrupted) return h('span', { class: 'pill stop' }, 'Interrupted');
   if (run.queued) return h('span', { class: 'pill' }, 'Queued');
@@ -83,10 +83,10 @@ function chrome(at) {
   select.onchange = () => { localStorage.setItem('asm.project', select.value); location.hash = link(select.value, 'board'); };
   const tab = (name, label) => h('a', { href: link(at.project, name), 'aria-current': (at.section === name || (name === 'board' && at.section === 'runs')) ? 'page' : undefined }, label);
   document.getElementById('nav').replaceChildren(tab('board', 'Runs'), tab('lines', 'Lines'), tab('stats', 'Stats'));
-  document.getElementById('who').replaceChildren(
+  document.getElementById('who').replaceChildren(...[
     h('span', {}, `${state.me.user} · ${state.me.role}`),
     state.me.via === 'token' ? h('button', { class: 'link', onclick: signOut }, 'Sign out') : null,
-  );
+  ].filter(Boolean));
 }
 
 function signOut() {
@@ -214,17 +214,28 @@ function nextPanel(project, run) {
   const g = run.gate;
   if (run.status === 'awaiting-approval' && g) {
     const fb = h('textarea', { id: 'feedback', placeholder: 'What should change? Needed to send the work back.', value: ui.feedback || '', oninput: (e) => { ui.feedback = e.target.value; } });
+    const asked = run.asked && run.asked.length ? run.asked : null;
+    if (asked) fb.placeholder = 'Your answer.';
     return h('section', { class: 'panel next' },
-      h('h2', {}, g.required ? 'Required sign-off' : 'Sign-off'),
-      h('p', {}, `The run is waiting for ${g.instructions ? 'a decision' : 'someone to check the work'} at `, h('b', { class: 'mono' }, g.station), '.'),
+      h('h2', {}, asked ? 'Needs your answer' : g.required ? 'Required sign-off' : 'Sign-off'),
+      asked
+        ? [h('p', {}, 'The station ', h('b', { class: 'mono' }, g.station), ' could not decide by itself. It asks:'), h('ul', {}, asked.map((q) => h('li', {}, q)))]
+        : h('p', {}, `The run is waiting for ${g.instructions ? 'a decision' : 'someone to check the work'} at `, h('b', { class: 'mono' }, g.station), '.'),
       g.instructions ? h('pre', { class: 'doc' }, g.instructions.trim()) : null,
       (g.review || []).map((name) => [h('h3', { class: 'docname' }, name), h('pre', { class: 'doc', tabindex: '0' }, ui.docs && ui.docs[name] !== undefined ? ui.docs[name] : 'Loading…')]),
       g.may_decide
         ? [
             h('div', { class: 'field gap' }, h('label', { for: 'feedback', class: 'sr' }, 'Feedback'), fb),
             h('div', { class: 'actions' },
-              h('button', { class: 'primary', onclick: () => act(project, run, 'decision', { decision: 'approve', feedback: ui.feedback }, 'Approved. The run carries on.') }, 'Approve'),
-              h('button', { class: 'danger', onclick: () => { if (!(ui.feedback || '').trim()) { toast('Say what should change first.', true); document.getElementById('feedback').focus(); return; } act(project, run, 'decision', { decision: 'reject', feedback: ui.feedback }, 'Sent back with your feedback.'); } }, 'Send back'),
+              asked
+                ? [
+                    h('button', { class: 'primary', onclick: () => { if (!(ui.feedback || '').trim()) { toast('Write your answer first.', true); document.getElementById('feedback').focus(); return; } act(project, run, 'decision', { decision: 'reject', feedback: ui.feedback }, 'Answer sent. The station tries again with it.'); } }, 'Send answer'),
+                    h('button', { onclick: () => act(project, run, 'decision', { decision: 'approve' }, 'The run carries on with what it has.') }, 'Carry on without an answer'),
+                  ]
+                : [
+                    h('button', { class: 'primary', onclick: () => act(project, run, 'decision', { decision: 'approve', feedback: ui.feedback }, 'Approved. The run carries on.') }, 'Approve'),
+                    h('button', { class: 'danger', onclick: () => { if (!(ui.feedback || '').trim()) { toast('Say what should change first.', true); document.getElementById('feedback').focus(); return; } act(project, run, 'decision', { decision: 'reject', feedback: ui.feedback }, 'Sent back with your feedback.'); } }, 'Send back'),
+                  ],
             ),
           ]
         : h('p', { class: 'muted' }, `You cannot decide this one: ${g.why_not}.`),
@@ -234,11 +245,19 @@ function nextPanel(project, run) {
   const stop = run.may_run ? h('button', { class: 'danger', onclick: () => { if (confirm('Cancel this run? Work in flight is stopped.')) act(project, run, 'cancel', {}, 'Cancelled.'); } }, 'Cancel run') : null;
   if (run.status === 'failed') return h('section', { class: 'panel next stop' }, h('h2', {}, 'Failed'), h('p', {}, run.failure || 'See the activity below.'), h('div', { class: 'actions' }, retry('Retry from the failed station', {})));
   if (run.status === 'cancelled') return h('section', { class: 'panel next' }, h('h2', {}, 'Cancelled'), h('p', {}, 'Nothing more will happen unless someone picks it back up.'), h('div', { class: 'actions' }, retry('Pick it back up', {})));
-  if (run.status === 'done') return h('section', { class: 'panel next go' }, h('h2', {}, 'Done'), h('p', {}, 'Every station finished. What it produced is listed under Artifacts.'));
+  if (run.status === 'done') {
+    const kids = run.children || [];
+    const branch = run.checkout && run.checkout.branch;
+    return h('section', { class: 'panel next go' }, h('h2', {}, kids.length ? 'Done: handed on' : 'Done'),
+      kids.length
+        ? h('p', {}, 'The work carries on in ', kids.map((c, i) => [i ? ', ' : '', h('a', { href: link(project, 'runs', c.run) }, `the run on ${c.line}`)]), '.')
+        : h('p', {}, 'Every station finished. What it produced is listed under Artifacts.'),
+      branch ? h('p', {}, 'Its changes are on the branch ', h('b', { class: 'mono' }, branch), `${run.checkout.commits ? ` (${run.checkout.commits} commit${run.checkout.commits === 1 ? '' : 's'})` : ''}. Nothing was merged.`) : null);
+  }
   if (run.status === 'awaiting-host') return h('section', { class: 'panel next' }, h('h2', {}, 'Waiting for its session'), h('p', {}, 'This run is driven from an agent session or chat app, which does the agent stations itself. It is waiting for that session at ', h('b', { class: 'mono' }, run.station), '.'), h('div', { class: 'actions' }, stop));
   if (run.interrupted) return h('section', { class: 'panel next stop' }, h('h2', {}, 'Interrupted'), h('p', {}, 'The server stopped while it was working on this run. Nothing is working on it now.'), h('div', { class: 'actions' }, retry('Resume', { force: true }), stop));
   return h('section', { class: 'panel next' }, h('h2', {}, run.queued ? 'Queued' : 'Working'),
-    h('p', {}, run.queued ? 'Waiting for another run in this project to finish its current work.' : ['The server is working at ', h('b', { class: 'mono' }, run.station || '…'), '. This page updates by itself.']),
+    h('p', {}, run.queued ? 'Waiting its turn: this project is working on as many runs as it is set to.' : ['The server is working at ', h('b', { class: 'mono' }, run.station || '…'), '. This page updates by itself.']),
     h('div', { class: 'actions' }, stop));
 }
 
@@ -270,6 +289,8 @@ async function runPage(project, id) {
         h('h1', {}, firstLine(run.request)),
         h('p', { class: 'meta' }, pill(run), h('span', {}, `Line: ${run.line}`), h('span', {}, `Started by ${run.created_by}`), when(run.created_at),
           run.cost_usd !== undefined ? h('span', {}, `Cost so far ${money(run.cost_usd)}`) : null,
+          run.parent ? h('a', { href: link(project, 'runs', run.parent.run) }, 'Sent here by intake') : null,
+          run.checkout && run.checkout.branch && run.status !== 'done' ? h('span', {}, 'Branch ', h('span', { class: 'mono' }, run.checkout.branch)) : null,
           run.ticket ? (run.ticket.url && /^https?:/.test(run.ticket.url) ? h('a', { href: run.ticket.url, rel: 'noreferrer' }, `Ticket ${run.ticket.ref}`) : h('span', {}, `Ticket ${run.ticket.ref}`)) : null),
       ),
     ),

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { RunEvent, RunState } from './types.js';
+import { mainProjectOf } from './checkout.js';
 import { UserError, exists, nowIso, slugify } from './util.js';
 
 // A run lives entirely in files under the project, so any harness, a person,
@@ -11,8 +12,14 @@ import { UserError, exists, nowIso, slugify } from './util.js';
 //   .assembly-line/runs/<id>/artifacts/     what stations produce
 //   .assembly-line/runs/<id>/packets/       the exact instructions each station was given
 
+/** Where a run's stations work: its own checkout if it has one, else the project folder. */
+export function workDir(run: RunState): string {
+  return run.checkout?.dir ?? run.projectDir;
+}
+
 export function runsDir(projectDir: string): string {
-  return path.join(projectDir, '.assembly-line', 'runs');
+  // A command run inside a run's own checkout still reads and writes the project's runs.
+  return path.join(mainProjectOf(projectDir), '.assembly-line', 'runs');
 }
 
 export function runDir(projectDir: string, id: string): string {
@@ -25,6 +32,61 @@ export function artifactsDir(run: RunState): string {
 
 export function artifactPath(run: RunState, name: string): string {
   return path.join(artifactsDir(run), name);
+}
+
+/**
+ * Harnesses only let an agent write inside its working folder. A run that works in its own
+ * checkout therefore gets a copy of its artifacts inside that checkout: agents read and
+ * write the copy, and what they wrote is copied back when they finish. The project's
+ * `.assembly-line/runs/<id>/artifacts` stays the place everything else reads.
+ */
+export function stagedArtifactsDir(run: RunState): string | undefined {
+  const c = run.checkout;
+  return c && !c.closed?.removed && fs.existsSync(c.root) ? path.join(c.root, STAGE, 'artifacts') : undefined;
+}
+
+/** Folder inside a run's checkout that holds the copy. Kept out of git by the checkout. */
+export const STAGE = '.asm-run';
+
+/** The path an agent station is given for an artifact. */
+export function agentPath(run: RunState, file: string): string {
+  const staged = stagedArtifactsDir(run);
+  const home = artifactsDir(run);
+  return staged && (file === home || file.startsWith(home + path.sep)) ? path.join(staged, path.relative(home, file)) : file;
+}
+
+/** Copy every file that is missing or older at the destination, keeping its timestamp. */
+function copyNewer(from: string, to: string): void {
+  if (!fs.existsSync(from)) return;
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const a = path.join(from, entry.name);
+    const b = path.join(to, entry.name);
+    if (entry.isDirectory()) copyNewer(a, b);
+    else if (entry.isFile()) {
+      const sa = fs.statSync(a);
+      const sb = fs.existsSync(b) ? fs.statSync(b) : undefined;
+      // Whole milliseconds: that is what a copied timestamp keeps.
+      if (sb && Math.floor(sb.mtimeMs) >= Math.floor(sa.mtimeMs)) continue;
+      fs.mkdirSync(to, { recursive: true });
+      fs.copyFileSync(a, b);
+      fs.utimesSync(b, sa.atime, sa.mtime);
+    }
+  }
+}
+
+/** Before an agent works: bring the checkout's copy up to date. `fresh` names outputs that must not linger from an earlier attempt. */
+export function stageArtifacts(run: RunState, fresh: string[] = []): void {
+  const staged = stagedArtifactsDir(run);
+  if (!staged) return;
+  for (const name of fresh) if (!fs.existsSync(artifactPath(run, name))) fs.rmSync(path.join(staged, name), { force: true });
+  fs.mkdirSync(staged, { recursive: true });
+  copyNewer(artifactsDir(run), staged);
+}
+
+/** After an agent worked: take what it wrote in the checkout's copy. */
+export function collectArtifacts(run: RunState): void {
+  const staged = stagedArtifactsDir(run);
+  if (staged) copyNewer(staged, artifactsDir(run));
 }
 
 export function packetPath(run: RunState, stationId: string): string {
@@ -104,6 +166,6 @@ export function loadRun(projectDir: string, idOrPrefix?: string): RunState {
   }
   const run = JSON.parse(fs.readFileSync(path.join(runDir(projectDir, id), 'run.json'), 'utf8')) as RunState;
   // The project may have been moved or cloned elsewhere since the run started.
-  run.projectDir = projectDir;
+  run.projectDir = mainProjectOf(projectDir);
   return run;
 }

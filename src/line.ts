@@ -21,12 +21,12 @@ interface Location {
 
 // Dots appear in the ids of stations that came from a sub-line: `review.check`.
 const ID_RE = /^[a-z0-9][a-z0-9_.-]*$/;
-const KINDS = new Set(['agent', 'shell', 'human', 'line']);
+const KINDS = new Set(['agent', 'shell', 'human', 'line', 'handoff']);
 const WORKSPACES = new Set(['none', 'read', 'write']);
-const GATES = new Set(['approval', 'required-approval']);
+const GATES = new Set(['approval', 'required-approval', 'when-asked']);
 const STATION_KEYS = new Set([
   'id', 'name', 'kind', 'role', 'instructions', 'prompt', 'inputs', 'outputs', 'workspace', 'run', 'line', 'with',
-  'gate', 'verdict', 'independent', 'on_fail', 'timeout_minutes', 'locked', 'variants', 'reviewers', 'pass', 'each', 'skills',
+  'gate', 'verdict', 'independent', 'on_fail', 'timeout_minutes', 'locked', 'variants', 'reviewers', 'pass', 'each', 'skills', 'route', 'allow',
 ]);
 const PASS_RULES = new Set(['all', 'majority', 'any']);
 
@@ -118,7 +118,7 @@ function normalizeStation(raw: unknown, loc: Location): Station {
     if (!STATION_KEYS.has(key)) fail(where, `station "${id}" has an unknown field "${key}"`);
   }
   const st = { ...raw } as unknown as Station;
-  st.kind = st.kind ?? (st.run !== undefined ? 'shell' : st.line !== undefined ? 'line' : 'agent');
+  st.kind = st.kind ?? (st.run !== undefined ? 'shell' : st.line !== undefined ? 'line' : st.route !== undefined ? 'handoff' : 'agent');
   if (!KINDS.has(st.kind)) fail(where, `station "${id}" has unknown kind "${st.kind}"`);
   if (st.skills !== undefined) {
     if (!Array.isArray(st.skills) || st.skills.some((s) => typeof s !== 'string' || !s.trim())) fail(where, `station "${id}": "skills" must be a list of skill names`);
@@ -152,6 +152,9 @@ function mapText(st: Station, fn: (text: string) => string): void {
   if (st.instructions) st.instructions = fn(st.instructions);
   if (st.run) st.run = fn(st.run);
   if (st.each) st.each = fn(st.each);
+  if (st.route) st.route = fn(st.route);
+  if (typeof st.allow === 'string') st.allow = fn(st.allow);
+  else if (Array.isArray(st.allow)) st.allow = st.allow.map(fn);
   if (st.inputs) st.inputs = st.inputs.map(fn);
   if (st.outputs) st.outputs = st.outputs.map(fn);
   for (const v of Object.values(st.variants ?? {})) {
@@ -315,12 +318,14 @@ function resolve(ref: string, ctx: LineContext, near: Catalog | undefined, stack
     audience: doc.audience ?? base?.audience,
     owner: doc.owner ?? loc.catalog?.owner ?? base?.owner,
     tags: doc.tags ?? base?.tags,
+    checkout: doc.checkout ?? base?.checkout,
     ref: loc.ref,
     lineage,
     params,
     values,
     stations,
   };
+  if (line.checkout !== undefined && line.checkout !== 'shared' && line.checkout !== 'per-run') fail(loc.ref, `"checkout" is "shared" or "per-run", not "${String(line.checkout)}"`);
   const wanted = splitVersion(ref).version;
   if (wanted && wanted !== line.version) {
     throw new UserError(`"${ref}" asks for version ${wanted}, but ${loc.ref} is at version ${line.version ?? '(none)'}`);
@@ -396,6 +401,10 @@ export function validateStations(stations: Station[]): string[] {
     } else if (st.kind === 'agent') {
       if (!st.instructions || !st.instructions.trim()) errors.push(`${at} has no instructions (set "instructions" or "prompt")`);
       if (st.role !== undefined && typeof st.role !== 'string') errors.push(`${at}: "role" must be text`);
+    } else if (st.kind === 'handoff') {
+      if (typeof st.route !== 'string' || !st.route.trim()) errors.push(`${at} is a handoff station without a "route" (the file that says which line to start)`);
+      else if (!produced.has(st.route)) errors.push(`${at} takes its route from "${st.route}", but no earlier station produces it`);
+      if (st.allow !== undefined && typeof st.allow !== 'string' && (!Array.isArray(st.allow) || st.allow.some((x) => typeof x !== 'string'))) errors.push(`${at}: "allow" must be a list of line names or patterns`);
     } else if (st.kind !== 'human') {
       errors.push(`${at} has kind "${st.kind}", which cannot run`);
     }
@@ -415,7 +424,9 @@ export function validateStations(stations: Station[]): string[] {
       if (typeof st.each !== 'string' || !produced.has(st.each)) errors.push(`${at} takes its steps from "${st.each}", but no earlier station produces it`);
     }
     if (st.workspace !== undefined && !WORKSPACES.has(st.workspace)) errors.push(`${at}: workspace must be none, read or write`);
-    if (st.gate !== undefined && !GATES.has(st.gate)) errors.push(`${at}: gate must be approval or required-approval`);
+    if (st.gate !== undefined && !GATES.has(st.gate)) errors.push(`${at}: gate must be approval, required-approval or when-asked`);
+    if (st.gate === 'when-asked' && st.kind !== 'agent') errors.push(`${at}: only an agent station can ask for a person (gate: when-asked)`);
+    if ((st.route !== undefined || st.allow !== undefined) && st.kind !== 'handoff') errors.push(`${at}: "route" and "allow" belong on a handoff station`);
     for (const list of [st.inputs, st.outputs]) {
       if (list !== undefined && (!Array.isArray(list) || list.some((x) => typeof x !== 'string'))) {
         errors.push(`${at}: inputs and outputs must be lists of file names`);

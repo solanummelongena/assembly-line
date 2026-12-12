@@ -1,0 +1,65 @@
+name: intake
+version: "1.0.0"
+description: Give it any request. It picks the line that should handle it, fills in what that line needs, and starts a run there. It asks a person only when it cannot tell.
+audience: [any]
+# Sorting changes no files, so a run of this line never gets a checkout of its own.
+checkout: shared
+params:
+  lines:
+    description: The lines a request may be sent to, comma-separated, * allowed (for example "bug-fix, software-feature, docs-*"). Empty means any line this project can run.
+    default: ""
+  guidance:
+    description: Your team's own sorting rules in plain words (for example "anything that touches billing goes to software-feature-pr").
+    default: "(none)"
+stations:
+  - id: lines
+    name: List the lines a request can go to
+    run: asm line list --json --only "{{params.lines}}"
+  - id: sort
+    name: Pick the line for this request
+    role: planner
+    workspace: read
+    inputs: [lines.log]
+    outputs: [route.md]
+    gate: when-asked
+    instructions: |
+      Decide which line should handle this request, and prepare it for that line:
+
+      {{request}}
+
+      `lines.log` lists every line the request may go to, as JSON: `ref` (what to call it),
+      `description`, `audience`, and `params` (what it can be given; `required: true` means
+      it will not start without a value). Lines marked with `error` are broken; skip them.
+      Never pick `intake` itself.
+
+      The team's own sorting rules: {{params.guidance}}
+
+      How to choose:
+      - Go by what the request needs done, not by its wording. A request to change behaviour
+        that works as designed is a feature, even if it is written as a complaint.
+      - Prefer the most specific line that fits. A line of this project (`source: local`)
+        beats a shared template that does the same job.
+      - Look in the project when that settles it: whether the code, document or data the
+        request talks about exists, and what a required parameter's value should be (for
+        example the command that shows a bug).
+      - Do not start the work itself. Change nothing.
+
+      Write `route.md` with:
+      1. One or two sentences on why this line, and which other line came closest.
+      2. A fenced block that starts with ```route and holds YAML:
+         - `line:` the `ref` of the chosen line, exactly as listed.
+         - `request:` the request as the line should receive it. Keep the person's own words
+           and every detail they gave; add only what you established (file paths, the
+           failing command). Leave it out to pass the request on unchanged.
+         - `params:` a value for each required parameter, and any other you are sure of.
+
+      If you cannot tell which line fits, no line fits, or a required parameter has no value
+      you can establish, do not guess. Add one line per question to `route.md`, each
+      starting with `ASK:`, with the options you see. A person will answer and you will be
+      asked again with their answer. When you have an answer, do not repeat the question.
+  - id: start
+    name: Start the run on that line
+    kind: handoff
+    route: route.md
+    allow: "{{params.lines}}"
+    on_fail: { goto: sort, max_attempts: 3 }

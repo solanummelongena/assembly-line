@@ -6,7 +6,7 @@ import type { Project } from './app.js';
 import { listTemplates } from './catalog.js';
 import { type EngineDeps, advance, completeHostStation, decide, startRun } from './engine.js';
 import type { InvokeRequest, InvokeResult } from './harness.js';
-import { resolveLine } from './line.js';
+import { instantiate, resolveLine } from './line.js';
 import { artifactPath, readEvents } from './store.js';
 import { UserError, exists, isObject, readYaml, writeFile } from './util.js';
 
@@ -39,6 +39,8 @@ export interface Fixture {
     artifacts?: string[];
     /** How many steps an `each` station was split into. */
     steps?: Record<string, number>;
+    /** The lines that handoff stations started runs on, in order. */
+    started?: string[];
   };
 }
 
@@ -51,7 +53,7 @@ export interface FixtureResult {
 }
 
 const KEYS = new Set(['name', 'request', 'params', 'replies', 'shell', 'gates', 'auto', 'expect']);
-const EXPECT_KEYS = new Set(['status', 'failure', 'visits', 'order', 'artifacts', 'steps']);
+const EXPECT_KEYS = new Set(['status', 'failure', 'visits', 'order', 'artifacts', 'steps', 'started']);
 
 function pick<T>(seq: Seq<T> | undefined, visit: number): T | undefined {
   if (seq === undefined) return undefined;
@@ -136,6 +138,12 @@ export async function runFixture(project: Project, line: ResolvedLine, file: str
         return { code, output: `[fixture] exit ${code}\n` };
       },
       sleep: async () => {},
+      // A handoff starts nothing in a fixture; the line it names must exist, as it must for real.
+      handoff: (_parent, _st, route) => {
+        const to = resolveLine(route.line, project.ctx);
+        instantiate(to, route.params ?? {});
+        return { id: `fixture-${to.name}`, line: to } as RunState;
+      },
     };
 
     await advance(run, deps);
@@ -177,6 +185,10 @@ function compare(run: RunState, fx: Fixture, problems: string[]): void {
   }
   for (const name of expect.artifacts ?? []) {
     if (!exists(artifactPath(run, name))) problems.push(`artifact "${name}" was not produced`);
+  }
+  if (expect.started) {
+    const got = events.filter((e) => e.type === 'run.handoff').map((e) => String(e.data?.line));
+    if (got.join(' ') !== expect.started.join(' ')) problems.push(`runs were started on ${got.join(', ') || '(nothing)'}, expected ${expect.started.join(', ') || '(nothing)'}`);
   }
   for (const [id, want] of Object.entries(expect.steps ?? {})) {
     const got = events.filter((e) => e.type === 'step.done' && e.station === id).length;

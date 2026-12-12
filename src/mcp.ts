@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { depsFor, describeLine, describeRun, listRunnable, openProject, type Project } from './app.js';
+import { depsFor, describeLine, describeRun, listRunnable, openProject, runSetup, type Project } from './app.js';
 import { completeHostStation, currentStation, decide, advance, startRun, type EngineDeps } from './engine.js';
 import { resolveLine } from './line.js';
-import { runSkills } from './skills.js';
 import { artifactPath, loadRun, packetPath } from './store.js';
 import type { ResolvedLine, RunState } from './types.js';
 import { UserError, exists, whoami } from './util.js';
@@ -46,8 +45,17 @@ function depsAs(project: Project, run: RunState | undefined, ctx: McpContext): E
   return ctx.deps ? ctx.deps(project, run) : depsFor(project, run, undefined, undefined, { actor: ctx.actor });
 }
 
-function go(project: Project, ctx: McpContext, run: RunState, work: (deps: EngineDeps) => Promise<unknown>): Promise<unknown> {
-  return ctx.launch ? ctx.launch(run, work) : work(depsAs(project, run, ctx));
+async function go(project: Project, ctx: McpContext, run: RunState, work: (deps: EngineDeps) => Promise<unknown>): Promise<unknown> {
+  if (ctx.launch) return ctx.launch(run, work);
+  // Runs a handoff station starts are carried on here, one after another.
+  const started: RunState[] = [];
+  const deps = (r: RunState) => (ctx.deps ? ctx.deps(project, r) : depsFor(project, r, undefined, undefined, { actor: ctx.actor, onSpawn: (c) => started.push(c) }));
+  const out = await work(deps(run));
+  while (started.length) {
+    const child = started.shift()!;
+    await advance(child, deps(child));
+  }
+  return out;
 }
 
 function open(project: Project, ctx: McpContext, runId?: string): RunState {
@@ -119,11 +127,9 @@ const TOOLS: Tool[] = [
       // On a shared server, prefer its own agents when it has any: a remote caller cannot change project files.
       const byServer = a.stations_by ? a.stations_by === 'server' : !!ctx.remote && !!ctx.canWork?.(probe);
       const run = startRun({
-        line,
-        skills: runSkills(project, line),
+        ...runSetup(project, line),
         request: String(a.request ?? ''),
         params: (a.params as Record<string, string>) ?? {},
-        projectDir: project.dir,
         host: !byServer,
         hostHarness: byServer ? undefined : 'mcp',
         auto: project.loaded.config.autonomy === 'auto',
