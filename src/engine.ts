@@ -1,14 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunState, Station, StationState, Step, Target, Ticket, Usage } from './types.js';
+import type { Config, HarnessSpec, HookEvent, ResolvedLine, RunSkill, RunState, Station, StationState, Step, Target, Ticket, Usage } from './types.js';
 import { type Invoker } from './harness.js';
 import { instantiate, shellLogName } from './line.js';
 import { OWN_GROUP, stop, track } from './proc.js';
 import { type PacketExtras, buildPacket, capturesReply, parseSteps, parseVerdict, previousDir } from './packet.js';
 import { type RouteContext, resolveTargets } from './routing.js';
 import { artifactPath, artifactsDir, logEvent, newRunId, packetPath, saveRun, spentSince } from './store.js';
-import { UserError, exists, globMatch, money, nowIso, writeFile } from './util.js';
+import { UserError, asmBinDir, exists, globMatch, money, nowIso, writeFile } from './util.js';
 
 export interface ShellOptions {
   cwd: string;
@@ -48,6 +48,8 @@ export interface StartOptions {
   harness?: string;
   actor: string;
   ticket?: Ticket;
+  /** The skills the line's stations name, already read (see runSkills). */
+  skills?: Record<string, RunSkill>;
 }
 
 /** Create a run. The line is copied into it, so later template changes do not affect it. */
@@ -73,12 +75,15 @@ export function startRun(opts: StartOptions): RunState {
     updatedAt: now,
     createdBy: opts.actor,
     ...(opts.ticket ? { ticket: opts.ticket } : {}),
+    ...(opts.skills ? { skills: opts.skills } : {}),
   };
   saveRun(run);
   logEvent(run, {
     type: 'run.started',
     actor: opts.actor,
-    data: { line: run.line.ref, lineage: run.line.lineage, request: run.request, params: run.params, ...(opts.ticket ? { ticket: `${opts.ticket.kind}:${opts.ticket.ref}` } : {}) },
+    data: { line: run.line.ref, lineage: run.line.lineage, request: run.request, params: run.params, ...(opts.ticket ? { ticket: `${opts.ticket.kind}:${opts.ticket.ref}` } : {}),
+      ...(opts.skills ? { skills: Object.fromEntries(Object.entries(opts.skills).map(([k, s]) => [k, `${s.ref}${s.version ? `@${s.version}` : ''} (${s.hash})`])) } : {}),
+    },
   });
   return run;
 }
@@ -150,7 +155,9 @@ const defaultShell: ShellRunner = (command, opts) =>
   });
 
 function shellEnv(run: RunState, st?: Station): Record<string, string> {
+  const bin = asmBinDir();
   return {
+    ...(bin ? { PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}` } : {}),
     ASM_RUN_ID: run.id,
     ASM_ARTIFACTS: artifactsDir(run),
     ASM_LINE: run.line.name,

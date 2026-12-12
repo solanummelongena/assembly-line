@@ -3,6 +3,7 @@ import readline from 'node:readline';
 import { depsFor, describeLine, describeRun, listRunnable, openProject, type Project } from './app.js';
 import { completeHostStation, currentStation, decide, advance, startRun, type EngineDeps } from './engine.js';
 import { resolveLine } from './line.js';
+import { runSkills } from './skills.js';
 import { artifactPath, loadRun, packetPath } from './store.js';
 import type { ResolvedLine, RunState } from './types.js';
 import { UserError, exists, whoami } from './util.js';
@@ -119,6 +120,7 @@ const TOOLS: Tool[] = [
       const byServer = a.stations_by ? a.stations_by === 'server' : !!ctx.remote && !!ctx.canWork?.(probe);
       const run = startRun({
         line,
+        skills: runSkills(project, line),
         request: String(a.request ?? ''),
         params: (a.params as Record<string, string>) ?? {},
         projectDir: project.dir,

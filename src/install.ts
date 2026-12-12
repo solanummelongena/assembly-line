@@ -45,6 +45,7 @@ After every \`asm\` command, read the last lines of output: they say what the ru
 
 - \`asm status\` shows the current run; \`asm status --all\` lists runs; \`asm log\` shows its history.
 - \`asm template list\` shows templates shared by the user's team; \`asm template use <ref>\` adds one to this project so it can be customised.
+- \`asm skill status\` shows the shared skills this project uses and whether newer versions exist; \`asm skill sync\` installs the versions recorded in \`.assembly-line/skills.yaml\`.
 - \`asm line test <line>\` checks a line against its fixtures without using any model; \`asm stats\` reports how past runs went.
 - All commands act on the most recent run unless you pass a run id.
 `;

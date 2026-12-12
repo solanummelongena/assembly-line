@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { CatalogEntry, Config } from './types.js';
-import { type Catalog, type Scope, builtinCatalog, checkName, openCatalog } from './catalog.js';
+import { type Catalog, type Scope, builtinCatalogs, checkName, openCatalog } from './catalog.js';
 import { UserError, deepMerge, exists, getPath, homeDir, isObject, leafPaths, readYaml, writeYaml } from './util.js';
 
 export const DEFAULT_CONFIG: Config = {
@@ -96,8 +96,8 @@ export function loadConfig(projectDir: string): LoadedConfig {
   const repoRaw = readConfigFile(repoFile);
 
   // Catalogs pinned by the repo win over a same-named one registered by the user.
-  const catalogs: Catalog[] = [builtinCatalog()];
-  const seen = new Set<string>([catalogs[0]!.name]);
+  const catalogs: Catalog[] = builtinCatalogs();
+  const seen = new Set<string>(catalogs.map((c) => c.name));
   const add = (entries: CatalogEntry[], scope: Scope) => {
     for (const entry of entries) {
       if (seen.has(entry.name)) continue;

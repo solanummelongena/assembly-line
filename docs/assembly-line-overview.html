@@ -349,6 +349,7 @@ footer { margin-top: 64px; padding-top: 18px; border-top: 1px solid var(--line);
     <tr><td>Command line</td><td>src/cli.ts</td><td>The <code>asm</code> command: init, run, status, approve, reject, retry, stats, templates, catalogs, line tests, install.</td></tr>
     <tr><td>Chat connector</td><td>src/mcp.ts</td><td>Serves the same operations to chat apps over the Model Context Protocol.</td></tr>
     <tr><td>Skill installer</td><td>src/install.ts</td><td>Writes an Agent Skill into the folder each harness reads, so a session can drive runs itself.</td></tr>
+    <tr><td>Skill library</td><td>src/skills.ts</td><td>Shares skills through catalogs with version numbers: add, pin, update, sync, check and publish, and hands a skill's text to a station. Includes the MIT-licensed pstack and Cursor Team Kit skills under third_party/.</td></tr>
     <tr><td>Line loader</td><td>src/line.ts</td><td>Finds a line, applies extends and patches, enforces locks, expands sub-lines, fills parameters, validates.</td></tr>
     <tr><td>Engine</td><td>src/engine.ts</td><td>Moves a run: starts stations, fails over between harnesses, splits a station into plan steps, gathers several reviewers, runs hooks, applies gates, sends work back, retries, cancels.</td></tr>
     <tr><td>Router</td><td>src/routing.ts</td><td>Turns a station's role into a harness and model, with fallbacks, escalation and review independence.</td></tr>
@@ -481,7 +482,7 @@ patch:
 <li class="req"><span class="num">13</span><div class="body"><p class="what"><strong>Layered config.</strong> Company defaults, then org, team, repo and user, each overriding the last.</p></div><span class="pill built">Built</span></li>
 <li class="req"><span class="num">14</span><div class="body"><p class="what"><strong>Extension points.</strong> Custom stations, custom tools, before and after hooks, custom gates.</p><p class="note">Custom stations, shell checks as gates, custom harness definitions and hooks (before and after a station, at a gate, when a run ends) exist. Per-station tools do not.</p></div><span class="pill partial">Partly built</span></li>
 <li class="req"><span class="num">15</span><div class="body"><p class="what"><strong>Harness and model agnostic.</strong> A station declares what it needs; adapters map that to a specific harness or model.</p></div><span class="pill built">Built</span></li>
-<li class="req"><span class="num">16</span><div class="body"><p class="what"><strong>Internal catalog.</strong> Publish and version lines and stations so teams can reuse each other&#x27;s.</p><p class="note">A catalog is a folder or git repo. Templates carry a version, and a catalog can be pinned to a branch or tag.</p></div><span class="pill built">Built</span></li>
+<li class="req"><span class="num">16</span><div class="body"><p class="what"><strong>Internal catalog.</strong> Publish and version lines and stations so teams can reuse each other&#x27;s.</p><p class="note">A catalog is a folder or git repo that shares line templates and skills. Each published change is a numbered version with a git tag, a project records the versions it uses, and a teammate can move to a newer one or stay on an older one.</p></div><span class="pill built">Built</span></li>
 </ol></section>
 <section class="group"><h3>All orgs, all roles</h3><ol class="reqs">
 <li class="req"><span class="num">17</span><div class="body"><p class="what"><strong>Non-code deliverables.</strong> Product specs, analyses, docs, support replies and runbooks, each with its own notion of verified.</p></div><span class="pill built">Built</span></li>
@@ -527,11 +528,12 @@ patch:
 </ol></section>
 
 <h2 id="later">Nice to have</h2>
-<p>Four ideas from this list are now partly built, and are no longer listed below:</p>
+<p>Five ideas from this list are now partly built, and are no longer listed below:</p>
 <ul>
   <li><strong>Triggers:</strong> another system can start one fixed line by calling the server with that trigger's own secret. There are no schedules; a scheduler has to make the call.</li>
   <li><strong>Chat approvals:</strong> Approve and Send back buttons in Slack. Not Teams, and not checked against the live Slack service.</li>
-  <li><strong>Learning loop:</strong> <code>asm lessons</code> lists every reason work was sent back, and the <code>lesson-to-check</code> template turns a repeated one into a lint rule, test or script. Nothing proposes changes to a line by itself.</li>
+  <li><strong>Learning loop:</strong> <code>asm lessons</code> lists every reason work was sent back, and the <code>lesson-to-check</code> template turns a repeated one into a lint rule, test or script. Two lines, <code>improve-skill</code> and <code>improve-line</code>, propose one change from that evidence, have it reviewed, wait for a person, and publish it as a new version for the team. A person has to start them, and nothing measures whether the new version does better.</li>
+  <li><strong>Importing skills:</strong> existing Agent Skills can be published into a team catalog, and the pstack and Cursor Team Kit skills (MIT) are included, each copy carrying its license.</li>
   <li><strong>Work-order board:</strong> the server's run board groups runs by what they need. It has no priorities or limits on work in progress.</li>
 </ul>
 <p>None of the following is started.</p>
@@ -547,7 +549,7 @@ patch:
 <li><strong>Model bake-off:</strong> replay a recorded run on a different model and compare</li>
 <li><strong>Sealed tests:</strong> the builder cannot see the acceptance tests it must pass</li>
 <li><strong>Generic protocol worker:</strong> any Agent Client Protocol agent becomes a worker without a custom adapter</li>
-<li><strong>Importers:</strong> bring in existing skills and spec-driven setups</li>
+<li><strong>Importers:</strong> bring in spec-driven setups from other tools</li>
 <li><strong>Local models:</strong> for data that cannot leave the company</li>
 <li><strong>Self-hosting:</strong> air-gapped install, data residency and compliance exports</li>
 <li><strong>Chargeback:</strong> cost reporting per org</li>
@@ -558,8 +560,9 @@ patch:
 <h2 id="checked">What has been checked</h2>
 <h3>Tried for real</h3>
 <ul>
-  <li>The automated test suite of 74 tests passes. Besides the engine, lines, routing and templates it now covers the server's sign-in, roles and rules, cancelling work in flight, resuming after a restart, MCP over HTTP, the remote command line, triggers, cost parsing and budgets, cloud agents and the connectors.</li>
-  <li>Five real runs with Claude Code as the worker completed, the latest on the new bug-fix template: it showed the bug failing, fixed it, showed the same command passing, and an independent reviewer sent the first fix write-up back once.</li>
+  <li>The automated test suite of 79 tests passes. Besides the engine, lines, routing and templates it now covers skill versions (publish, add, stay on an older version, sync), the server's sign-in, roles and rules, cancelling work in flight, resuming after a restart, MCP over HTTP, the remote command line, triggers, cost parsing and budgets, cloud agents and the connectors.</li>
+  <li>Six real runs with Claude Code as the worker completed. One, on the bug-fix template, showed the bug failing, fixed it, showed the same command passing, and an independent reviewer sent the first fix write-up back once.</li>
+  <li>The skill library was tried as two teammates sharing a catalog through a git repository: one published a skill, the other added it, a real run of <code>improve-skill</code> with Claude Code changed it and published version 1.1.0 with a tag, and the other moved to 1.1.0, went back to 1.0.0, and re-installed from a clean checkout. The first attempt at that run was stopped by its reviewer three times; the template's wording was corrected and the second attempt finished.</li>
   <li>A real Claude Code session drove a run through the installed skill, and another through the chat connector, both stopping at the sign-off without deciding it.</li>
   <li>A real Claude Code session connected to the shared server over MCP with a token, started a run there, and reported the gate instead of deciding it.</li>
   <li>The web page was driven in a headless browser, in light and dark mode and at phone width: sign in, start a run from the form, send back, approve, cancel a command in flight, resume after the server was stopped mid-run, and a viewer being refused.</li>

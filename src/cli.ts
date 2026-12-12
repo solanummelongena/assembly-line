@@ -19,6 +19,10 @@ import { serveMcp } from './mcp.js';
 import { login, remote } from './remote.js';
 import { DEFAULT_SERVER_CONFIG, type Role, type ServerConfig, addToken, loadServerConfig, removeToken, saveServerConfig, serverConfigFile } from './server/auth.js';
 import { listen } from './server/index.js';
+import {
+  addSkills, checkSkill, commitCatalog, countSkills, findSkill, listSkills, nextVersion, publishSkill, removeSkill, runSkills,
+  skillStatus, syncSkills, updateSkills, type Added,
+} from './skills.js';
 import { collectStats, describeStats } from './stats.js';
 import { listRunIds, loadRun, packetPath } from './store.js';
 import type { RunState } from './types.js';
@@ -41,8 +45,25 @@ Lines and templates
   asm template use <ref> [--as <name>] [--fork] [--param k=v]
                                       add a template to this project: linked by default
                                       (gets updates), or --fork for a full private copy
-  asm template publish <line> --catalog <name> [--as <name>] [--release <version>] [--flatten]
-                                      share one of this project's lines as a template
+  asm template publish <line> --catalog <name> [--as <name>] [--release <version> | --bump patch|minor|major]
+                                      [--note <what changed>] [--commit] [--flatten]
+                                      share one of this project's lines as a template; --commit also
+                                      commits and tags it in the catalog's git repo
+
+Skills (shared instructions for agents, with versions)
+  asm skill list [--catalog <name>]   skills shared through catalogs
+  asm skill show <catalog>/<skill>    what a skill says, its version and its history
+  asm skill add <catalog>/<skill>... [--harness <a,b>] [--at <tag>]
+                                      copy skills into this project and record their versions
+                                      (<catalog>/* adds all; <catalog>/<skill>@1.2.0 stays on a version)
+  asm skill status                    this project's skills: version, local edits, newer versions
+  asm skill sync [--force]            make this project's copies match skills.yaml (after a pull)
+  asm skill update [<skill>...]       move to the version the catalog has now
+  asm skill remove <skill>
+  asm skill check <skill-or-folder>   check a skill is well formed
+  asm skill publish <skill> --catalog <name> [--release <version> | --bump patch|minor|major]
+                                      [--note <what changed>] [--from <folder>] [--commit]
+                                      share this project's copy as a new version
 
 Catalogs (where shared templates live)
   asm catalog list
@@ -115,6 +136,9 @@ const OPTIONS = {
   catalog: { type: 'string' },
   line: { type: 'string' },
   release: { type: 'string' },
+  bump: { type: 'string' },
+  at: { type: 'string' },
+  commit: { type: 'boolean' },
   ref: { type: 'string' },
   name: { type: 'string' },
   owner: { type: 'string' },
@@ -226,7 +250,7 @@ function cmdDoctor(project: Project, flags: Flags): void {
   }
   print('\nCatalogs:');
   for (const c of project.loaded.catalogs) {
-    print(`  ${c.name.padEnd(12)} ${c.available ? `${listTemplates(c).length} template(s)` : `UNAVAILABLE: ${c.problem}`}  [${c.scope}] ${c.source}`);
+    print(`  ${c.name.padEnd(16)} ${c.available ? `${listTemplates(c).length} template(s), ${countSkills(c)} skill(s)` : `UNAVAILABLE: ${c.problem}`}  [${c.scope}] ${c.source}`);
   }
   print('\nSettings come from (later wins):');
   for (const l of project.loaded.layers) print(`  ${l.name}${l.file ? `  ${l.file}` : ''}`);
@@ -310,6 +334,123 @@ function cmdCatalog(project: Project, sub: string | undefined, args: string[], f
   }
 }
 
+function describeAdded(a: Added): string {
+  const version = a.version ?? a.hash;
+  const what = !a.changed ? `${version}, already current` : a.previous && a.previous !== a.version ? `${a.previous} -> ${version}` : version;
+  return `  ${a.name}  ${what}${a.at ? `  (staying at ${a.at})` : ''}  from ${a.from}`;
+}
+
+function cmdSkill(project: Project, sub: string | undefined, args: string[], flags: Flags): void {
+  const harnesses = flags.harness ? flags.harness.split(',').map((h) => h.trim()).filter(Boolean) : undefined;
+  switch (sub ?? 'list') {
+    case 'list': {
+      const cats = project.loaded.catalogs.filter((c) => !flags.catalog || c.name === flags.catalog);
+      if (flags.catalog && cats.length === 0) throw new UserError(`Unknown catalog "${flags.catalog}". See "asm catalog list".`);
+      const all = cats.flatMap((c) => listSkills(c));
+      if (flags.json) return print(JSON.stringify(all, null, 2));
+      if (all.length === 0) return print('No shared skills found. Publish one with "asm skill publish <skill> --catalog <name>".');
+      for (const s of all) {
+        const d = (s.description ?? '').replace(/\s+/g, ' ');
+        print(`${s.ref}${s.version ? `  ${s.version}` : ''}${s.license ? `  [${s.license}]` : ''}`);
+        if (d) print(`    ${d.length > 150 ? `${d.slice(0, 147)}...` : d}`);
+      }
+      return;
+    }
+    case 'show': {
+      const info = findSkill(project.loaded.catalogs, need(args[0], 'skill reference, like pstack/unslop'));
+      if (flags.json) return print(JSON.stringify(info, null, 2));
+      print(`${info.ref}${info.version ? `  version ${info.version}` : ''}${info.license ? `  license ${info.license}` : ''}`);
+      print(`Folder: ${info.dir}\n`);
+      print(fs.readFileSync(info.file, 'utf8').trimEnd());
+      const log = path.join(info.dir, 'CHANGELOG.md');
+      if (exists(log)) print(`\n${fs.readFileSync(log, 'utf8').trimEnd()}`);
+      return;
+    }
+    case 'add': {
+      if (args.length === 0) need(undefined, 'skill reference, like pstack/unslop');
+      const added = addSkills(project, args, { harnesses, at: flags.at, force: flags.force });
+      if (flags.json) return print(JSON.stringify(added, null, 2));
+      print(`Added ${added.length} skill(s) to ${[...new Set(added.flatMap((a) => a.dirs.map((d) => path.dirname(d))))].join(', ')}:`);
+      for (const a of added) print(describeAdded(a));
+      print('Recorded in .assembly-line/skills.yaml. Commit that file; teammates run "asm skill sync" to get the same versions.');
+      return;
+    }
+    case 'status': {
+      const states = skillStatus(project);
+      if (flags.json) return print(JSON.stringify(states, null, 2));
+      if (states.length === 0) return print('This project uses no shared skills yet. See "asm skill list".');
+      for (const s of states) {
+        const notes: string[] = [];
+        if (s.state === 'missing') notes.push(`not installed in ${s.where.join(', ')}: run "asm skill sync"`);
+        if (s.state === 'changed here') notes.push(`edited in ${s.where.join(', ')}: "asm skill publish ${s.name} --catalog <name>" shares the edit, "asm skill sync --force" discards it`);
+        if (s.latest && s.at) notes.push(`staying at ${s.at}; the catalog has ${s.latest.version ?? s.latest.hash}`);
+        else if (s.latest) notes.push(`the catalog has ${s.latest.version && s.latest.version !== s.version ? s.latest.version : 'a changed copy'}: run "asm skill update ${s.name}"`);
+        if (s.problem) notes.push(s.problem);
+        print(`${s.name}  ${s.version ?? '(no version)'}  from ${s.from}  ${notes.length ? '' : 'up to date'}`);
+        for (const n of notes) print(`    ${n}`);
+      }
+      return;
+    }
+    case 'sync': {
+      const res = syncSkills(project, { force: flags.force });
+      if (flags.json) return print(JSON.stringify(res, null, 2));
+      for (const d of res.installed) print(`Installed ${d}`);
+      for (const d of res.kept) print(`Left alone (edited here): ${d}. Pass --force to replace it.`);
+      for (const p of res.problems) print(`Problem: ${p}`);
+      if (res.installed.length + res.kept.length + res.problems.length === 0) print('Every skill already matches skills.yaml.');
+      if (res.problems.length) process.exitCode = 1;
+      return;
+    }
+    case 'update': {
+      const added = updateSkills(project, args, { force: flags.force });
+      if (flags.json) return print(JSON.stringify(added, null, 2));
+      if (added.length === 0) return print('This project uses no shared skills yet.');
+      for (const a of added) print(describeAdded(a));
+      if (added.some((a) => a.changed)) print('Commit .assembly-line/skills.yaml so teammates move to the same versions.');
+      return;
+    }
+    case 'remove': {
+      const name = need(args[0], 'skill name');
+      const removed = removeSkill(project, name);
+      print(`Removed "${name}"${removed.length ? ` from ${removed.join(', ')}` : ''}`);
+      return;
+    }
+    case 'check': {
+      const arg = need(args[0], 'skill name or folder');
+      const direct = path.resolve(project.dir, arg);
+      const dir = exists(path.join(direct, 'SKILL.md')) ? direct
+        : Object.values(installTargets(harnessSpecs(project.loaded.config))).map((t) => path.join(project.dir, t.skills_dir, arg)).find((d) => exists(path.join(d, 'SKILL.md')));
+      if (!dir) throw new UserError(`No skill found at "${arg}"`);
+      const res = checkSkill(dir);
+      if (flags.json) print(JSON.stringify({ dir, ...res }, null, 2));
+      else {
+        for (const p of res.problems) print(`Problem: ${p}`);
+        for (const w of res.warnings) print(`Warning: ${w}`);
+        print(res.problems.length ? `${path.relative(project.dir, dir) || dir}: ${res.problems.length} problem(s)` : `${path.relative(project.dir, dir) || dir}: well formed`);
+      }
+      if (res.problems.length) process.exitCode = 1;
+      return;
+    }
+    case 'publish': {
+      const name = need(args[0], 'name of the skill to publish');
+      const catName = need(flags.catalog, '--catalog <name>');
+      const cat = project.loaded.catalogs.find((c) => c.name === catName);
+      if (!cat) throw new UserError(`Unknown catalog "${catName}". See "asm catalog list".`);
+      const res = publishSkill(project, name, cat, { from: flags.from, version: flags.release, bump: flags.bump, note: flags.note, commit: flags.commit });
+      if (flags.json) return print(JSON.stringify(res, null, 2));
+      print(`Published ${res.ref} ${res.version}${res.previous ? ` (was ${res.previous})` : ''} to ${res.dir}`);
+      if (res.committed) {
+        print(`Committed ${res.committed.commit} and tagged ${res.committed.tag} in ${res.committed.root}`);
+        print(`To share it, push that commit and tag: git -C ${res.committed.root} push origin HEAD ${res.committed.tag}`);
+      } else print(`To share it, commit and push in ${cat.dir} (or publish with --commit)`);
+      print(`Teammates get it with: asm catalog update ${cat.name} && asm skill update ${name}`);
+      return;
+    }
+    default:
+      throw new UserError(`Unknown skill command "${sub}"`);
+  }
+}
+
 function cmdTemplate(project: Project, sub: string | undefined, args: string[], flags: Flags): void | Promise<void> {
   switch (sub) {
     case undefined:
@@ -342,10 +483,18 @@ function cmdTemplate(project: Project, sub: string | undefined, args: string[], 
       const catName = need(flags.catalog, '--catalog <name>');
       const cat = project.loaded.catalogs.find((c) => c.name === catName);
       if (!cat) throw new UserError(`Unknown catalog "${catName}". See "asm catalog list".`);
-      const res = publishTemplate(project, lineName, cat, { as: flags.as, version: flags.release, flatten: flags.flatten });
-      print(`Published ${res.ref} to ${res.dir}`);
+      const name = flags.as ?? lineName;
+      const current = listTemplates(cat).find((t) => t.name === name)?.version;
+      const version = flags.release || flags.bump || flags.commit ? nextVersion(current, { version: flags.release, bump: flags.bump }) : undefined;
+      const res = publishTemplate(project, lineName, cat, { as: flags.as, version, flatten: flags.flatten });
+      print(`Published ${res.ref}${version ? ` ${version}${current ? ` (was ${current})` : ''}` : ''} to ${res.dir}`);
       print(`Others can use it with: asm template use ${res.ref}`);
-      if (exists(path.join(cat.dir, '.git')) || cat.git) print(`To share it, commit and push in ${cat.dir}`);
+      if (flags.commit) {
+        const summary = (flags.note ?? '').trim().split('\n')[0];
+        const done = commitCatalog(cat, [path.join('templates', name)], `template ${name} ${version}${summary ? `: ${summary}` : ''}`, `template/${name}@${version}`);
+        print(`Committed ${done.commit} and tagged ${done.tag} in ${done.root}`);
+        print(`To share it, push that commit and tag: git -C ${done.root} push origin HEAD ${done.tag}`);
+      } else if (exists(path.join(cat.dir, '.git')) || cat.git) print(`To share it, commit and push in ${cat.dir}`);
       return;
     }
     default:
@@ -428,6 +577,7 @@ async function cmdRun(project: Project, args: string[], flags: Flags): Promise<v
     line,
     request,
     ticket,
+    skills: runSkills(project, line),
     params: parseParams(flags.param),
     projectDir: project.dir,
     host: flags.host !== undefined,
@@ -573,6 +723,9 @@ async function main(): Promise<void> {
       return cmdCatalog(project, rest[0], rest.slice(1), flags);
     case 'template':
       return cmdTemplate(project, rest[0], rest.slice(1), flags);
+    case 'skill':
+    case 'skills':
+      return cmdSkill(project, rest[0], rest.slice(1), flags);
     case 'line':
     case 'lines':
       return cmdLine(project, rest[0], rest.slice(1), flags);

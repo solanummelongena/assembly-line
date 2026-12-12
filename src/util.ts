@@ -186,6 +186,28 @@ export function which(bin: string): string | undefined {
   return undefined;
 }
 
+/**
+ * A folder holding an `asm` command that runs this copy of the program, so a line's shell
+ * stations can call `asm` even when it was started as `node .../cli.js` and is not on PATH.
+ */
+export function asmBinDir(): string | undefined {
+  if (process.platform === 'win32') return undefined;
+  const cli = path.join(import.meta.dirname, 'cli.js');
+  if (!fs.existsSync(cli)) return undefined;
+  const dir = path.join(homeDir(), 'bin');
+  const file = path.join(dir, 'asm');
+  const text = `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(cli)} "$@"\n`;
+  try {
+    if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== text) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(file, text, { mode: 0o755 });
+    }
+    return dir;
+  } catch {
+    return undefined;
+  }
+}
+
 export function copyDir(from: string, to: string): void {
   fs.cpSync(from, to, { recursive: true });
 }

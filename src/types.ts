@@ -26,6 +26,8 @@ export interface Station {
   prompt?: string;
   inputs?: string[];
   outputs?: string[];
+  /** Skills whose instructions are handed to whoever does the station: a name this project has, or `<catalog>/<name>`. */
+  skills?: string[];
   workspace?: Workspace;
   /** Shell stations: the command to run in the project directory. */
   run?: string;
@@ -346,11 +348,25 @@ export interface RunState {
   cost?: Usage;
   /** The ticket this run was started from, if any. */
   ticket?: Ticket;
+  /** The skills its stations use, as they were when the run started. Keyed by the name the line uses. */
+  skills?: Record<string, RunSkill>;
   /** Set once the on_finish hooks have run for the current outcome. */
   finishNotified?: boolean;
   createdAt: string;
   updatedAt: string;
   createdBy: string;
+}
+
+/** One skill as a run was given it. */
+export interface RunSkill {
+  /** `<catalog>/<name>`, or the bare name of a skill that exists only in this project. */
+  ref: string;
+  version?: string;
+  hash: string;
+  /** Where the skill's other files were when the run started. */
+  dir?: string;
+  /** The body of its SKILL.md. */
+  text: string;
 }
 
 export interface RunEvent {

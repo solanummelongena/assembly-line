@@ -1,0 +1,7 @@
+name: cursor-team-kit
+owner: Cursor
+description: The skills from the Cursor Team Kit plugin (MIT), copied unchanged from github.com/cursor/plugins. Some pstack skills call these.
+version: "1.2.0"
+license: MIT
+source: https://github.com/cursor/plugins/tree/main/cursor-team-kit
+commit: c6a1d764ee9eb0308ee099e17c04e566c76128b9

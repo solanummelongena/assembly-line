@@ -103,6 +103,21 @@ export function openCatalog(entry: CatalogEntry, scope: Scope, projectDir: strin
   return base;
 }
 
+/** Catalogs that ship with the package: the starter templates, then skills from other projects under third_party/. */
+export function builtinCatalogs(): Catalog[] {
+  const out = [builtinCatalog()];
+  const root = path.join(path.dirname(builtinCatalogDir()), 'third_party');
+  if (!exists(root)) return out;
+  for (const e of fs.readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const dir = path.join(root, e.name);
+    const metaFile = path.join(dir, 'catalog.yaml');
+    if (!e.isDirectory() || !exists(metaFile)) continue;
+    const meta = readYaml<{ name?: string; description?: string; owner?: string }>(metaFile) ?? {};
+    out.push({ name: meta.name ?? e.name, dir, source: 'built in', scope: 'builtin', git: false, available: true, description: meta.description, owner: meta.owner });
+  }
+  return out;
+}
+
 export function builtinCatalog(): Catalog {
   const dir = builtinCatalogDir();
   const meta = readYaml<{ name?: string; description?: string; owner?: string }>(path.join(dir, 'catalog.yaml')) ?? {};

@@ -26,7 +26,7 @@ const WORKSPACES = new Set(['none', 'read', 'write']);
 const GATES = new Set(['approval', 'required-approval']);
 const STATION_KEYS = new Set([
   'id', 'name', 'kind', 'role', 'instructions', 'prompt', 'inputs', 'outputs', 'workspace', 'run', 'line', 'with',
-  'gate', 'verdict', 'independent', 'on_fail', 'timeout_minutes', 'locked', 'variants', 'reviewers', 'pass', 'each',
+  'gate', 'verdict', 'independent', 'on_fail', 'timeout_minutes', 'locked', 'variants', 'reviewers', 'pass', 'each', 'skills',
 ]);
 const PASS_RULES = new Set(['all', 'majority', 'any']);
 
@@ -120,6 +120,10 @@ function normalizeStation(raw: unknown, loc: Location): Station {
   const st = { ...raw } as unknown as Station;
   st.kind = st.kind ?? (st.run !== undefined ? 'shell' : st.line !== undefined ? 'line' : 'agent');
   if (!KINDS.has(st.kind)) fail(where, `station "${id}" has unknown kind "${st.kind}"`);
+  if (st.skills !== undefined) {
+    if (!Array.isArray(st.skills) || st.skills.some((s) => typeof s !== 'string' || !s.trim())) fail(where, `station "${id}": "skills" must be a list of skill names`);
+    if (st.kind !== 'agent') fail(where, `station "${id}": only agent stations can use skills`);
+  }
   loadPrompt(st, loc);
   loadVariants(st, loc);
   st.origin = loc.ref;

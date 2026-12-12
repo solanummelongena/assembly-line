@@ -9,6 +9,7 @@ import { advance, cancel, completeHostStation, currentStation, decide, retry, st
 import { invokeHarness, isAllowed, type Invoker } from '../harness.js';
 import { collectLessons, describeLessons } from '../lessons.js';
 import { resolveLine } from '../line.js';
+import { runSkills } from '../skills.js';
 import { handleMcp, type McpContext, type McpRequest } from '../mcp.js';
 import { collectStats, describeStats } from '../stats.js';
 import { artifactsDir, listRunIds, loadRun, packetPath, readEvents } from '../store.js';
@@ -285,6 +286,7 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
       }
       const run = startRun({
         line,
+        skills: runSkills(project, line),
         request,
         params: (body.params as Record<string, string>) ?? {},
         projectDir: project.dir,
@@ -486,6 +488,7 @@ export function createApp(cfg: ServerConfig, opts: ServerOptions = {}): App {
     const actor = `trigger:${t.name}`;
     const run = startRun({
       line,
+      skills: runSkills(project, line),
       request: [t.request?.trim(), said].filter(Boolean).join('\n\n'),
       params: { ...(t.params ?? {}) },
       projectDir: project.dir,

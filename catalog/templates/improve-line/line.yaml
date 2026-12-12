@@ -1,0 +1,102 @@
+name: improve-line
+version: "1.0.0"
+description: Improve one of this project's lines from how its runs have gone, prove it with the line's own test runs, and publish it as a new version of the team's template.
+audience: [any]
+params:
+  line:
+    description: Name of the line in this project to improve (a file in .assembly-line/lines).
+    required: true
+  catalog:
+    description: The catalog the new version is published to.
+    required: true
+  bump:
+    description: "How big the change is for people who use the line: patch, minor or major."
+    default: patch
+stations:
+  - id: evidence
+    name: Collect how the line has been doing
+    run: |
+      asm line show {{params.line}}
+      echo "--- how past runs went ---"
+      asm stats
+      echo "--- what people, reviewers and checks sent back ---"
+      asm lessons --line {{params.line}}
+      echo "--- the line's test runs today ---"
+      asm line test {{params.line}} || echo "(some test runs fail today; see above)"
+  - id: propose
+    name: Choose one change
+    role: planner
+    workspace: read
+    inputs: [evidence.log]
+    outputs: [proposal.md]
+    gate: approval
+    instructions: |
+      Improve the line `{{params.line}}`. The reason given: {{request}}
+
+      Read the line's file under `.assembly-line/lines/` and its test runs under
+      `.assembly-line/fixtures/{{params.line}}/` if there are any. `evidence.log` shows the
+      line as it is, how its past runs went (where they failed, how often work was sent
+      back, what they cost) and the reasons work was sent back.
+
+      Choose the one change the evidence supports best. Examples: a check that runs
+      earlier, so a failure costs less; instructions reworded where the same thing keeps
+      being sent back; a station split, merged or removed; a cheaper role for mechanical
+      work or a stronger one where review keeps failing; a gate added or dropped.
+      Do not weaken a check or remove a gate to make runs pass more often.
+
+      Write `proposal.md`: the problem in one sentence with numbers from the evidence;
+      the exact change to the line file; the test run (fixture) that will show the new
+      behaviour, and which existing ones must still pass; what you chose not to change;
+      and whether people who use the line must do anything after they update. Do not
+      plan a change to the line's `version`: publishing sets it. That last
+      point decides the size of the release. This run will publish it as a
+      `{{params.bump}}` release, so say plainly if that is wrong.
+  - id: edit
+    name: Change the line
+    role: implementer
+    workspace: write
+    inputs: [proposal.md]
+    outputs: [change-notes.md]
+    instructions: |
+      Make the change in `proposal.md` to the line `{{params.line}}` under
+      `.assembly-line/lines/`. Add or update test runs under
+      `.assembly-line/fixtures/{{params.line}}/` so the new behaviour is covered (see
+      "Testing a line" in the assembly-line README for the format). Leave the line's
+      `version` alone: publishing sets it.
+
+      Run `asm line test {{params.line}}` until every test run passes. Do not delete or
+      loosen a test run to get there; if one is wrong, say why in your notes.
+
+      Write `change-notes.md`. Its first line is a one-sentence summary that will be the
+      release note. After it: what you changed in the line and the test runs you added or
+      changed. Do not paste test output into the notes: the next station runs the test
+      runs itself and its output is kept as `test.log`.
+  - id: test
+    name: Run the line's test runs
+    run: asm line test {{params.line}}
+    on_fail: { goto: edit, max_attempts: 3 }
+  - id: review
+    line: independent-review
+    with:
+      criteria: proposal.md
+      work: change-notes.md
+      subject: the edited line and its test runs in the working tree (see `git diff`), with `test.log` in the artifacts folder as the test runs' own output; check in particular that no check or gate was weakened. The proposal was approved by a person and is not edited afterwards, so judge the line, not the proposal's wording, and accept a difference from it that an earlier review asked for and the notes explain
+    on_fail: { goto: edit, max_attempts: 3 }
+  - id: release
+    name: Approve the new version
+    kind: human
+    # Publishing reaches everyone who uses the catalog, so a person always decides,
+    # even in a run started with --auto, and a line that extends this one cannot drop it.
+    gate: required-approval
+    locked: true
+    inputs: [proposal.md, change-notes.md, review.md]
+    instructions: |
+      Approving publishes this as a new version of the line for everyone who uses the
+      catalog. proposal.md says what changes and why, change-notes.md has the test results,
+      review.md is an independent reviewer's verdict. It goes out as a {{params.bump}}
+      release; if the proposal argues for a different size, cancel and start again with
+      that size. Send it back with what is wrong if it should not go out.
+    on_fail: { goto: edit }
+  - id: publish
+    name: Publish and tag the new version
+    run: asm template publish {{params.line}} --catalog {{params.catalog}} --bump {{params.bump}} --commit --note "$(head -n 1 "$ASM_ARTIFACTS/change-notes.md")"

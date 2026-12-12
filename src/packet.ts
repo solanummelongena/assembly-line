@@ -101,6 +101,23 @@ export function buildPacket(run: RunState, station: Station, target: Target, att
     lines.push('');
   }
 
+  if (station.skills?.length) {
+    lines.push('## Skills to follow');
+    lines.push('');
+    lines.push('These are your team\'s shared instructions for this kind of work. Follow them while doing the task above. Where one disagrees with the task, the task wins.');
+    for (const name of station.skills) {
+      const skill = run.skills?.[name];
+      lines.push('', `### ${name}${skill?.version ? ` (version ${skill.version})` : ''}`, '');
+      if (!skill) {
+        lines.push('(This skill was not loaded when the run started.)');
+        continue;
+      }
+      lines.push(skill.text);
+      if (skill.dir && !target.cloud && exists(skill.dir)) lines.push('', `Files this skill refers to are in ${skill.dir}`);
+    }
+    lines.push('');
+  }
+
   const inputs = [...(station.inputs ?? [])];
   if (station.each && !inputs.includes(station.each)) inputs.push(station.each);
   if (inputs.length) {

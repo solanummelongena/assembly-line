@@ -1,0 +1,7 @@
+name: pstack
+owner: Lauren Tan
+description: The skills from Lauren Tan's pstack plugin (MIT), copied unchanged from github.com/cursor/plugins.
+version: "0.15.51"
+license: MIT
+source: https://github.com/cursor/plugins/tree/main/pstack
+commit: c6a1d764ee9eb0308ee099e17c04e566c76128b9

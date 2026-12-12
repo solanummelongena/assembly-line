@@ -1,0 +1,11 @@
+name: a line is changed, its test runs pass on the second try, and it is published
+request: Builds keep failing at review for missing tests; check for them earlier
+params:
+  line: checkout
+  catalog: team
+shell:
+  test: [1, 0]
+expect:
+  status: done
+  visits: { edit: 2, test: 2, review.check: 1, publish: 1 }
+  artifacts: [evidence.log, proposal.md, change-notes.md, review.md, publish.log]

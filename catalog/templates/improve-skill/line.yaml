@@ -1,0 +1,103 @@
+name: improve-skill
+version: "1.0.0"
+description: Improve one of the team's shared skills from what keeps being sent back, and publish it as a new version that teammates can move to or stay behind.
+audience: [any]
+params:
+  skill:
+    description: Name of the skill to improve, as "asm skill status" shows it.
+    required: true
+  catalog:
+    description: The catalog the new version is published to.
+    required: true
+  bump:
+    description: "How big the change is for people who use the skill: patch, minor or major."
+    default: patch
+stations:
+  - id: evidence
+    name: Collect what was sent back
+    run: |
+      asm skill status
+      asm skill check {{params.skill}} || echo "(the skill has the problems above; fixing them is part of this run)"
+      echo "--- what people, reviewers and checks sent back in this project ---"
+      asm lessons
+  - id: propose
+    name: Choose one change
+    role: planner
+    workspace: read
+    inputs: [evidence.log]
+    outputs: [proposal.md]
+    gate: approval
+    instructions: |
+      Improve the shared skill `{{params.skill}}`. The reason given: {{request}}
+
+      Read all of this project's copy of the skill. Its folder is named `{{params.skill}}`
+      inside a harness skills folder (`.claude/skills`, `.agents/skills` or `.cursor/skills`).
+      `evidence.log` lists what people, reviewers and checks have sent back in this project.
+
+      Choose the one change that would have prevented the most of those, or that best
+      answers the reason given. Prefer, in this order:
+
+      1. Remove or shorten text that is not earning its place. Every line is read on every use.
+      2. Replace a paragraph of advice with a script or check the skill tells the agent to run.
+      3. Reword an instruction that was misread, with the misreading as your evidence.
+      4. Add an instruction, and only for a judgment call that no check can make.
+
+      If the lesson is something a linter, a type or a test could enforce, say so and
+      recommend the line `starter/lesson-to-check` (run with `asm run`) instead of making
+      the skill longer.
+
+      Do not plan changes to the skill's version or to its CHANGELOG.md: publishing writes both.
+
+      Write `proposal.md`: the problem in one sentence, with the send-backs quoted as
+      evidence; the exact change (old text, new text, files added or removed); what you
+      chose not to change and why; how someone could tell in a month whether it helped;
+      and whether people who use the skill must do anything differently after they update.
+      That last point decides the size of the release. This run will publish it as a
+      `{{params.bump}}` release, so say plainly if that is wrong.
+  - id: edit
+    name: Change the skill
+    role: implementer
+    workspace: write
+    inputs: [proposal.md]
+    outputs: [change-notes.md]
+    instructions: |
+      Make the change in `proposal.md` to this project's copy of the skill
+      `{{params.skill}}`. If several harness skills folders hold a copy, change every one
+      so they stay identical. Change nothing the proposal does not name, and leave the
+      version alone: publishing sets it.
+
+      Run `asm skill check {{params.skill}}` and fix what it reports.
+
+      Write `change-notes.md`. Its first line is a one-sentence summary that will be the
+      changelog entry. After it: the files you changed, and each changed passage before
+      and after. Do not report check results in the notes: the next station runs the
+      check itself and its output is kept as `check.log`.
+  - id: check
+    name: Check the skill is well formed
+    run: asm skill check {{params.skill}}
+    on_fail: { goto: edit, max_attempts: 3 }
+  - id: review
+    line: independent-review
+    with:
+      criteria: proposal.md
+      work: change-notes.md
+      subject: the edited skill in the working tree (see `git diff`), read as an agent that will follow it word for word and knows nothing else; `check.log` in the artifacts folder is the format check's own output. The proposal was approved by a person and is not edited afterwards, so judge the skill, not the proposal's wording, and accept a difference from it that an earlier review asked for and the notes explain
+    on_fail: { goto: edit, max_attempts: 3 }
+  - id: release
+    name: Approve the new version
+    kind: human
+    # Publishing reaches everyone who uses the catalog, so a person always decides,
+    # even in a run started with --auto, and a line that extends this one cannot drop it.
+    gate: required-approval
+    locked: true
+    inputs: [proposal.md, change-notes.md, review.md]
+    instructions: |
+      Approving publishes this as a new version of the skill for everyone who uses the
+      catalog. proposal.md says what changes and why, change-notes.md shows the text before
+      and after, review.md is an independent reviewer's verdict. It goes out as a
+      {{params.bump}} release; if the proposal argues for a different size, cancel and
+      start again with that size. Send it back with what is wrong if it should not go out.
+    on_fail: { goto: edit }
+  - id: publish
+    name: Publish and tag the new version
+    run: asm skill publish {{params.skill}} --catalog {{params.catalog}} --bump {{params.bump}} --commit --note "$(head -n 1 "$ASM_ARTIFACTS/change-notes.md")"

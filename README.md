@@ -54,6 +54,8 @@ The starter catalog that ships with `asm`:
 | `starter/software-feature-pr` | engineering | the same, then commit, push and open a pull request after a required sign-off |
 | `starter/bug-fix` | engineering | show the bug failing, find the cause, fix, show the same command passing, independent review, sign-off on the evidence |
 | `starter/lesson-to-check` | engineering, platform | turn a correction people keep giving into a lint rule, test or script |
+| `starter/improve-skill` | any | change a shared skill from what keeps being sent back, review it, publish it as a new version |
+| `starter/improve-line` | any | change one of your lines from how its runs went, prove it with the line's test runs, publish it as a new version |
 | `starter/docs-update` | docs, engineering, support | outline, edit the pages, docs check, independent review |
 | `starter/design-spec` | design, product | problem, three options, design spec, independent review, owner sign-off |
 | `starter/product-brief` | product, design, marketing | frame, research, brief, independent review, owner sign-off |
@@ -103,7 +105,7 @@ stations:
 Station fields: `id`, `name`, `kind` (`agent`, `shell`, `human`, `line`), `role`,
 `instructions` or `prompt` (a Markdown file), `inputs`, `outputs`, `workspace`, `run`,
 `line` + `with`, `gate` (`approval`, `required-approval`), `verdict`, `independent`,
-`on_fail`, `timeout_minutes`, `locked`, `reviewers` + `pass`, `each`, `variants`.
+`on_fail`, `timeout_minutes`, `locked`, `reviewers` + `pass`, `each`, `variants`, `skills`.
 
 `asm line show <line>` prints the resolved stations; `asm line validate` checks every line
 in the project, including that each input is produced by an earlier station.
@@ -242,6 +244,114 @@ cannot remove, replace or change it:
 ```
 asm: Station "security" is locked by payments/pay-feature and cannot be removed
 ```
+
+## Skills: share, version, improve
+
+A **skill** is a folder with a `SKILL.md`: instructions an agent picks up when the work
+calls for them (the open [Agent Skills](https://agentskills.io) format, read by Claude
+Code, Cursor, Codex and others). A catalog shares skills the same way it shares line
+templates, under `skills/<name>/`, and every published change is a numbered version.
+
+```bash
+asm skill list                                  # what the catalogs you have added share
+asm skill add payments/reply-style              # copy it into this project
+asm skill status                                # versions in use, local edits, newer versions
+```
+
+`asm skill add` copies the skill into the skills folder of each harness the project uses
+(`.claude/skills`, `.cursor/skills`, `.agents/skills`; choose with `--harness a,b`) and
+records it in `.assembly-line/skills.yaml`:
+
+```yaml
+install_to: [claude-code, cursor]
+skills:
+  reply-style: { from: payments/reply-style, version: 1.1.0, hash: 0f3c9a52be71 }
+```
+
+Commit that file. A teammate who pulls runs `asm skill sync` and has exactly the same
+versions, whichever harness they use. The hash is of the skill's files, so an edit made in
+one project shows up in `asm skill status` instead of being silently overwritten.
+
+**Publishing a version.** Edit the project's copy, then:
+
+```bash
+asm skill publish reply-style --catalog payments --bump minor \
+    --note "Answer first; stop repeating the question." --commit
+```
+
+That checks the skill is well formed, copies it into the catalog, sets its version, adds
+the note to the skill's `CHANGELOG.md`, and with `--commit` commits it in the catalog's
+git repository and tags it `skill/reply-style@1.1.0`. Pushing is left to you, so the change
+can go through a pull request like any other. `--bump` takes `patch`, `minor` or `major`;
+`--release 2.0.0` names the version outright.
+
+**Moving between versions.** Teammates decide when to move:
+
+```bash
+asm catalog update payments && asm skill update reply-style   # take the newest
+asm skill add payments/reply-style@1.0.0                      # or stay on, or go back to, an older one
+```
+
+The older version is fetched from the catalog's git history by its tag, and
+`asm skill status` keeps saying that a newer one exists.
+
+**Lines are versioned the same way.** `asm template publish <line> --catalog <name> --bump
+minor --commit` sets the template's version and tags it `template/<line>@<version>`.
+
+**Handing a skill to a station.** A station can name skills, and whoever does the station
+gets their text in the work packet, so it also reaches a headless worker or a cloud agent
+that never saw the project's skills folder:
+
+```yaml
+- id: draft
+  role: writer
+  skills: [reply-style, pstack/unslop]   # this project's copy, or <catalog>/<skill>
+  instructions: Draft the reply.
+```
+
+The run keeps the text, version and hash of each skill as it was at the start, so you can
+tell afterwards which version a piece of work was done with.
+
+### Improving skills and lines
+
+Two starter lines close the loop. Each one gathers the evidence, has an agent propose one
+change, stops for your approval of the proposal, makes the change, checks it, has an
+independent reviewer judge it, and then stops again: a person always approves the release,
+even in a run started with `--auto`. Only then is it published, committed and tagged.
+
+```bash
+asm run starter/improve-skill "Reviewers keep sending replies back for burying the answer" \
+    --param skill=reply-style --param catalog=payments --param bump=minor
+
+asm run starter/improve-line "Builds fail at review for missing tests; check earlier" \
+    --param line=checkout --param catalog=payments
+```
+
+`improve-skill` works from `asm lessons` (what people, reviewers and checks sent back) and
+is told to prefer cutting or rewording over adding. `improve-line` works from `asm stats`,
+`asm lessons` and the line's own test runs, which must pass before review, and it is told
+not to weaken a check or drop a gate to get there.
+
+### Skills that come with asm
+
+Two sets of MIT-licensed skills are included as read-only catalogs, copied unchanged from
+[cursor/plugins](https://github.com/cursor/plugins):
+
+| Catalog | What | License |
+|---|---|---|
+| `pstack` | The 60 skills of Lauren Tan's pstack 0.15.51: restating the goal, reproducing before fixing, proving a change works, turning corrections into checks, cutting filler from writing, and more | MIT, (c) Lauren Tan |
+| `cursor-team-kit` | 18 skills from Cursor Team Kit 1.2.0, some of which pstack calls | MIT, (c) Cursor |
+
+```bash
+asm skill list --catalog pstack
+asm skill add pstack/in-your-own-words pstack/unslop
+```
+
+Every copy carries its license file. They were written for the full pstack plugin in
+Cursor; copied one at a time they work as instructions, but some expect pieces only the
+plugin sets up. See `third_party/pstack/README.md` and `THIRD_PARTY_NOTICES.md`. To change
+one for your team, add it, edit it, and publish it to your own catalog under your own
+version numbers; the license file goes with it.
 
 ## Settings and policy
 
@@ -506,11 +616,16 @@ sentence in an instructions file. `asm run starter/lesson-to-check "<the correct
 has an agent propose the lint rule, test or script, add it after you approve the
 proposal, and prove it flags a bad example and passes a good one.
 
+When the lesson belongs in a shared skill or in the line itself, `starter/improve-skill`
+and `starter/improve-line` make the change and publish it as a new version for the team.
+See [Improving skills and lines](#improving-skills-and-lines).
+
 ## What is on disk
 
 ```
 .assembly-line/
   config.yaml          project settings and pinned catalogs (commit this)
+  skills.yaml          the shared skills this project uses, with versions (commit this)
   lines/               this project's lines (commit these)
   runs/<id>/           one folder per run (ignored by git)
     run.json           state, including a copy of the line as it was when the run started
@@ -521,6 +636,14 @@ proposal, and prove it flags a bad example and passes a good one.
 
 ## Not built yet
 
+- Measuring whether a changed skill or line is better. The improve lines rest on the
+  evidence, a reviewer and a person; nothing yet runs the same task with the old and the
+  new version and compares the results.
+- Sharing anything but skills and lines through a catalog. Subagent definitions, hooks
+  and tool scripts that are not inside a skill folder are not installed by `asm skill add`.
+  (The two subagent files pstack ships are in `third_party/pstack/agents` for you to copy.)
+- Proposing improvements unprompted. Someone starts an improve run; nothing watches
+  `asm lessons` and starts one.
 - Parallel work. Stations run one after another, and a shared server works on one run per
   project at a time because runs share the project's checkout. Running several at once
   needs a checkout per run.

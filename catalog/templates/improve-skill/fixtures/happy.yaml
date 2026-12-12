@@ -1,0 +1,9 @@
+name: a skill is changed, checked, reviewed, approved and published
+request: Reviewers keep sending back replies that open with a summary of the question
+params:
+  skill: house-style
+  catalog: team
+expect:
+  status: done
+  order: [evidence, propose, edit, check, review.check, publish]
+  artifacts: [evidence.log, proposal.md, change-notes.md, review.md, publish.log]

@@ -1,0 +1,12 @@
+name: nothing is published when the person at the release gate sends it back and the fix never passes
+request: The skill tells agents to ask before every command
+params:
+  skill: house-style
+  catalog: team
+gates:
+  release: reject
+shell:
+  check: [0, 1]
+expect:
+  status: failed
+  visits: { publish: 0 }

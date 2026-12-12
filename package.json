@@ -10,7 +10,9 @@
   "files": [
     "dist/src",
     "web",
-    "catalog"
+    "catalog",
+    "third_party",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
     "node": ">=20.11"
